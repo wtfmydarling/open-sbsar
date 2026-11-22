@@ -4,7 +4,7 @@ Read [SPEC.md](SPEC.md) for numeric conventions, execution environments and Open
 
 ## 1. Encoding and values
 
-At a function pointer: u16 instruction count, followed by that many variable-length instructions, then zero padding to four-byte alignment. Each instruction has header `op | (type<<6) | (operand_count<<10)` and `operand_count` u16 operands. Bits 0–5 are opcode; 6–9 type; 10–15 operand count. Instruction i defines register i; the last register is the result. Register references are u16. Valid dependency graphs refer backward; `0xffff` can denote an absent operand. Literal u32 words are encoded low halfword first and aligned to four bytes; insert a leading u16 padding operand when necessary and include it in operand count. For literal decoding the CPU skips `operand_count%2` leading halfwords. There is no function byte-length field. [References: `vm.rs::Func::decode`, `literal`; `write.py::Func::bytes`, `function`.]
+At a function pointer: u16 instruction count, followed by that many variable-length instructions, then zero padding to four-byte alignment. Each instruction has header `op | (type<<6) | (operand_count<<10)` and `operand_count` u16 operands. Bits 0–5 are opcode; 6–9 type; 10–15 operand count. Instruction i defines register i; the last register is the result. Register references are u16. Valid dependency graphs refer backward; `0xffff` can denote an absent operand. Literal u32 words are encoded low halfword first and aligned to four bytes; insert a leading u16 padding operand when necessary and include it in operand count. For literal decoding the CPU skips `operand_count%2` leading halfwords. There is no function byte-length field. The reference decoder stops at the last complete instruction if the file ends within a header or operand list. If even the instruction count is unavailable, it returns an empty instruction list. Evaluating an empty function yields Void. [References: `vm.rs::Func::decode`, `literal`; `write.py::Func::bytes`, `function`.]
 
 | Type code | Meaning | Components |
 |---|---|---:|
@@ -34,7 +34,7 @@ The runtime has Void, bool, float vector, integer vector and a string-UID value 
 | 12 | a,b | sequence side effects, return b |
 | 13 | a,b | concatenate vector components to result width |
 | 15 | a,b,c,d | component j = first component of operand j |
-| 16 | a, literal packed selector | component j = a[(selector>>(2*j))&3] |
+| 16 | a, literal packed selector | component j = a[(selector>>(2*j))&3]; scalars broadcast, an index beyond a vector’s width yields typed zero |
 | 17 | a | type cast; float-to-int floors |
 | 18,19,20,21,22 | a,b | add, subtract, multiply, divide, modulo |
 | 23 | a | negate |
@@ -65,7 +65,7 @@ Float divide uses IEEE division. Float modulo is `p-q*floor(p/q)`, preserving se
 
 Dot uses `min(width(a),width(b))`, at least one component, and requests `(a0,b0,a1,b1,…)`. Accumulate products in that order starting at zero. If both operands and result are integer use wrapping integer accumulation; otherwise use f32 accumulation and convert to result type. Comparisons use only component zero: two integers compare exactly; otherwise compare their f32 conversions. NaN comparisons follow IEEE rules. `and` and `or` request both operands in encoded order even when the first determines the result. [Reference: `vm.rs::Eval::compute`, `scalar_binary`.]
 
-`sqrt(x<=0)=0` in every environment. Node/value/FX logarithms return zero when x<=0; pixel log/log2 use f32 mathematical-library behavior. Exp2 is 2^x, not x². All remaining unary operations use the corresponding f32 operation, except CPU-context sine/cosine below. `toint` floors float input before the saturating cast; ordinary conversions elsewhere truncate. [Reference: `vm.rs::Eval::compute`.]
+`sqrt(x<=0)=0` in every environment. Node/value/FX logarithms return zero when x<=0; pixel log/log2 use f32 mathematical-library behavior with one CPU emulation rule for opcode 53. For a positive normal power of two strictly below one, move the f32 log2 result one representable value toward zero. Thus pixel `ceil(log2(0.5))` is zero. [Reference: `vm.rs::gpu_log2`.] Exp2 is 2^x, not x². All remaining unary operations use the corresponding f32 operation, except CPU-context sine/cosine below. `toint` floors float input before the saturating cast; ordinary conversions elsewhere truncate. [Reference: `vm.rs::Eval::compute`.]
 
 ### 2.2 CPU-context sine and cosine
 
@@ -89,6 +89,8 @@ cos(t)=trig_turns(t*(1/TAU_f32),.5)
 Keep the left-associated sum and intermediate f32 products. Cartesian uses this same sine/cosine in CPU contexts. Tan and atan2 retain library behavior. FX stamp raster rotation is a different calculation and does not use this polynomial. [Reference: `vm.rs::sbs_trig_turns`, `sbs_sin`, `sbs_cos`, `Eval::compute`.]
 
 ## 3. Lazy evaluation and sharing
+
+On recursive re-entry into an active scalar component, the evaluator supplies typed zero. Re-entry into an active whole-value evaluation yields Void. At 1024 active calls a further uncached evaluation fails the render. [Reference: `vm.rs::Eval`.]
 
 Maintain a memo entry per `(register,component)` and a separate whole-value cache for operations with whole-value effects. Evaluate result components from zero upward. On demand, scalar registers map any requested component to zero; vector component requests clamp at three. Return cached components without effects or random draws. Otherwise evaluate required operands in order, compute, cache and return. A random component draws only when first demanded.
 

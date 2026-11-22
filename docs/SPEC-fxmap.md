@@ -66,7 +66,7 @@ The ≥12 reuse is CPU behavior; arbitrary deeper graphs and shift limits remain
 
 Compute structural maximum quadrant depth over every tree branch, including untaken switch branches. Switch and iterate edges do not increment depth. Weight at depth d is 1 when hurst=0, otherwise `hurst^d / sum(k=0..max_depth,hurst^k)` with f32 summation ascending. Multiply by opacitymult. Negative/extreme hurst is not clamped in the CPU.
 
-Evaluate functions in traversal order, but replay draws in stable groups: generated patterns ascending by kind, then images. Image draws retain traversal order unless **any** image quadrant anywhere in the tree (including untaken branches) has a dynamic index; then stable-sort images by clamped input index. Variable mutations are not reordered with draws. Negative dynamic image indices saturate to zero; indices beyond the last input clamp to the last. No connected image inputs means no image draw. [References: `fxmap.rs::max_depth`, `weight_calc`, `scan_groups`, `render`, `draw_inner`.]
+The reference traversal fails after more than 2^28 tree visits per context. Evaluate functions in traversal order, but replay draws in stable groups: generated patterns ascending by kind, then images. Image draws retain traversal order unless **any** image quadrant anywhere in the tree (including untaken branches) has a dynamic index; then stable-sort images by clamped input index. Variable mutations are not reordered with draws. Negative dynamic image indices saturate to zero; indices beyond the last input clamp to the last. No connected image inputs means no image draw. [References: `fxmap.rs::max_depth`, `weight_calc`, `scan_groups`, `render`, `draw_inner`.]
 
 ## 3. Pattern geometry and coverage
 
@@ -85,27 +85,29 @@ For covered local u,v, define r²=u²+v², r=sqrt(r²), B=max(1−r²,0), S(x)=c
 | Kind | Pattern value |
 |---:|---|
 | 0 square | 1 |
-| 1 disc | r<=1 ? 1 : 0 |
+| 1 disc | `r<=1 ? 1 : 0` |
 | 2 paraboloid | B |
-| 3 bell | B^4 |
-| 4 gaussian | max(exp(−11.1*r²)−exp(−11.1),0) |
-| 5 thorn | max(1−r,0)^4 |
+| 3 bell | `B^4` |
+| 4 gaussian | `max(exp(−11.1*r²)−exp(−11.1),0)` |
+| 5 thorn | `max(1−r,0)^4` |
 | 6 pyramid | 1−max(abs(u),abs(v)) |
-| 7 brick | s<=0 ? 1 : S((1−abs(u))/s)*S((1−abs(v))/s) |
-| 8 gradation | (u+1)*.5*(1−max(s,0)) |
+| 7 brick | `s<=0 ? 1 : S((1−abs(u))/s)*S((1−abs(v))/s)` |
+| 8 gradation | `(u+1)*.5*(1−max(s,0))` |
 | 9 waves | formula below |
-| 10 half bell | B^4*factor below |
-| 11 ridged bell | B^4*(1−abs(u))²; supplement ignored |
-| 12 crescent | 6.75*r²*B²*factor below |
-| 13 capsule | max(1−20*(max(abs(u)−.77*max(s,0),0)²+v²),0) |
+| 10 half bell | `B^4*factor` below |
+| 11 ridged bell | `B^4*(1−abs(u))²`; supplement ignored |
+| 12 crescent | `6.75*r²*B²*factor` below |
+| 13 capsule | `max(1−20*(max(abs(u)−.77*max(s,0),0)²+v²),0)` |
 | 14 cone | max(1−r,0) |
-| 15 gradation offset | (u+1)*.5+s |
+| 15 gradation offset | `(u+1)*.5+s` |
 
 Waves: `waves=3+12*max(s,0); cycle=rem_euclid(.5*waves*u,1); half=min(cycle,1-cycle); x=4*min(half,.5-half); a=1.223936f32; wave=1-a*x*x+(a-1)*x*x*x*x; carrier=(half<.25?wave:-wave); p=B*(carrier+1)*.5`. This is not ordinary cosine.
 
-Half bell: d=1−max(s,0); factor=1−S(u/d) for d>0, S((u−d)/−d) for d<0, or `(u<=0)` for d=0. Crescent uses same d: factor=0 for d=0, otherwise 1−S((u+1)/(2*d)). [Reference for all patterns: `fxmap.rs::pattern`.]
+Half bell: d=1−max(s,0); factor=1−S(u/d) for d>0, S((u−d)/−d) for d<0, or `(u<=0)` for d=0. Crescent uses same d: factor=0 for d=0, otherwise `1−S((u+1)/(2*d))`. [Reference for all patterns: `fxmap.rs::pattern`.]
 
 ### 3.2 Image patterns and mip selection
+
+For nearest-filtered image stamps at exactly +0.5 or −0.5 turns, use (cos,sin)=(−1,0) for sample coordinates. Coverage and mip selection retain their own rotation calculations. This tie rule applies only to those two rotation values. [Reference: `fxmap.rs::sample_rotation`.]
 
 Build each input's mip chain in its own node storage format. Sample selected mip at `((u+1)/2,(v+1)/2)` against transparent black. Filter 2 is nearest at level zero; filter 1 is coupled bilinear level zero; filter 0 chooses a mip then coupled bilinear. Use original input format for interpolation even at higher mip levels. Gray in-bounds image samples have alpha one. Half border sampling applies half ties-away rounding described in SPEC.md.
 
@@ -147,7 +149,7 @@ Font tables use **big-endian** fields internally. The decoder in §A supports Tr
 
 Let sc=fontsize/(hhea.ascent−hhea.descent), in UV per font unit. Baseline anchor is `.5+position`; split at LF, ignore CR. Baseline step=`fontsize*(ascent-descent+lineGap)/(ascent-descent)`. Each line's pen advances with hmtx plus unrounded pair kern. Compute union of glyph ink X bounds at these pens (empty glyph bounds=(0,0)); line width=(hi−lo)*sc. For centre/right subtract half/all width from the **pen origin**, without also subtracting lo.
 
-Matrix maps output displacement to text displacement, column-major. Transform outlines by its inverse about the anchor. If abs(det)<=1e−12 substitute identity inverse. For glyph (fontX,fontY), text position is `(line_origin+pen*sc+fontX*sc,baseline-fontY*sc)`, then inverse-transform and scale by output W/H. Flatten curves in font units at tolerance `.35 / (sc * max(min(W*hypot(inv0,inv2),H*hypot(inv1,inv3)),1e-12))`; use the recursive outline algorithms in §A, without hinting or pixel snapping.
+Matrix maps output displacement to text displacement, column-major. Transform outlines by its inverse about the anchor. If abs(det)<=1e−12 substitute identity inverse. For glyph (fontX,fontY), text position is `(line_origin+pen*sc+fontX*sc,baseline-fontY*sc)`, then inverse-transform and scale by output W/H. Flatten curves in font units at tolerance `.35 / (sc * max(min(W*hypot(inv0,inv2),H*hypot(inv1,inv3)),1e-12))`; for TrueType quadratics the squared tolerance has a floor of 0.0001 font units squared, and each recursive call stops when the current contour already has 50,000 points. CFF cubics use their own subdivision test in §A.
 
 For whole-block clipping, union all nonempty lines' **unaligned** ink bounds lo_all,hi_all, align that union as one block, and pair its X endpoints with first-line ascent and last-line descent Y bounds. Transform all four corners; take their output bounding box. Inclusive clip columns floor(left*W)…ceil(right*W)−1; inclusive rows floor(top*H)…floor(bottom*H). This is not simply clipping each line to its own width.
 
@@ -601,6 +603,7 @@ impl<'a> Font<'a> {
 
 pub fn flatten_stb(contours: &[Vec<(f64, f64, bool)>], flat: f64) -> Vec<Vec<(f64, f64)>> {
     fn tess(poly: &mut Vec<(f64, f64)>, a: (f64, f64), q: (f64, f64), b: (f64, f64), f2: f64, n: u32) {
+        if poly.len() >= 50_000 { return; }
         let (mx, my) = ((a.0 + 2.0 * q.0 + b.0) / 4.0, (a.1 + 2.0 * q.1 + b.1) / 4.0);
         let (dx, dy) = ((a.0 + b.0) / 2.0 - mx, (a.1 + b.1) / 2.0 - my);
         if n <= 16 && dx * dx + dy * dy > f2 {
@@ -610,7 +613,7 @@ pub fn flatten_stb(contours: &[Vec<(f64, f64, bool)>], flat: f64) -> Vec<Vec<(f6
             poly.push(b);
         }
     }
-    let f2 = flat * flat;
+    let f2 = (flat * flat).max(1e-4);
     let half = |a: f64, b: f64| ((a as i64 + b as i64) >> 1) as f64;
     let mut out = vec![];
     for c in contours {
