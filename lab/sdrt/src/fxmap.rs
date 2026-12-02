@@ -1752,8 +1752,14 @@ fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool) -> Ren
             else if kinds.contains(&4) { Some("Gaussian requires CPU expf") }
             else if out.px.iter().flatten().any(|x| !x.is_finite()) { Some("non-finite background") }
             else if let Some((r, t)) = roi {
-                if r.iter().chain(t.iter()).any(|x| !x.is_finite() || x.abs() > 16.0)
+                // the GPU computes FX-space pixel positions with the CPU's f32 formula at any
+                // magnitude (tudor: renderroi and tilingroi (-15.5, 16.5)); tiling copies have
+                // their own budget (gpu_plan_chunk)
+                if r.iter().chain(t.iter()).any(|x| !x.is_finite() || x.abs() > ROI_LIMIT)
                     || r[1] - r[0] < 1.0 / 65536.0 || r[3] - r[2] < 1.0 / 65536.0 {
+                    if crate::envc::var("SDRT_GPU_LOG").is_ok() {
+                        eprintln!("GPU fxmap node {}: renderroi {r:?} tilingroi {t:?}", n.index);
+                    }
                     Some("non-finite, reversed, degenerate or excessive ROI")
                 } else {
                     None
@@ -1860,12 +1866,15 @@ fn gpu_plan(ctx: &Ctx, draws: &[DrawRec]) -> Result<GpuPlan, String> {
         roi:ctx.roi.map(|(r,_)|[r[0],r[2],r[1]-r[0],r[3]-r[2]])})
 }
 
+/// Largest render/tiling ROI coordinate the GPU FX-Map takes.
+const ROI_LIMIT: f32 = 4096.0;
+
 /// Exact CPU f64 coverage as rectangles plus rotated row intervals. Pixel sampling
 /// and ordered blending run on the GPU. Each packed table is below a storage binding.
 fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<Image, String> {
     if ctx.out.px.iter().flatten().any(|x| !x.is_finite()) { return Err("non-finite background".into()); }
     if let Some((r,t))=ctx.roi {
-        if r.iter().chain(t.iter()).any(|x| !x.is_finite() || x.abs()>16.0)
+        if r.iter().chain(t.iter()).any(|x| !x.is_finite() || x.abs()>ROI_LIMIT)
             || r[1]-r[0]<1.0/65536.0 || r[3]-r[2]<1.0/65536.0 {
             return Err("non-finite, reversed, degenerate or excessive ROI".into());
         }
