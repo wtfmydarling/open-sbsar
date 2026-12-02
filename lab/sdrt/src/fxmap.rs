@@ -1824,12 +1824,24 @@ fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool) -> Ren
 
 /// Partition only the already ordered draw list. A failed planning attempt has no
 /// output/VM side effects; retrying halves therefore preserves every per-pixel operation.
+/// Budgets of the GPU FX-Map tables, in vec4 entries. A chunk must fit one storage binding, and
+/// the host holds every chunk's table before the first dispatch.
+/// - CHUNK_TABLE: tile lists and stamps per chunk (32 stamps over all 262,144 tiles of an 8192²
+///   output: 8.4M references);
+/// - CHUNK_IMAGES: pattern-image texels per chunk (an 8192² level 0 and its whole mip chain, 4/3
+///   of it: perforated_metal_hex 110);
+/// - TOTAL_TABLES: all chunks together (2 GiB of host memory at most, only for such nodes);
+/// - MAX_CHUNKS: dispatches per node.
+const CHUNK_TABLE: usize = 16_000_000;
+const CHUNK_IMAGES: usize = 96_000_000;
+const TOTAL_TABLES: usize = 128_000_000;
+const MAX_CHUNKS: usize = 256;
+
 fn gpu_plan(ctx: &Ctx, draws: &[DrawRec]) -> Result<GpuPlan, String> {
     if draws.len() >= GPU_DRAW_LIMIT { return Err("draw collection budget".into()); }
     let all_len = draws.len();
-    // In Substance FX-Map, stamps occupy at least 8-12 vec4s each in the tile tables.
-    // Trees with >1.25M draws cannot fit in the 16,000,000 streamed table limit.
-    if all_len > 1_250_000 {
+    // stamps occupy at least 8-12 vec4s each in the tile tables
+    if all_len > TOTAL_TABLES / 12 {
         return Err("streamed tile table budget".into());
     }
     fn collect(ctx: &Ctx, draws: &[DrawRec], all_len: usize, tables: &mut Vec<Image>, total: &mut usize, done: &mut usize) -> Result<(), String> {
@@ -1842,11 +1854,11 @@ fn gpu_plan(ctx: &Ctx, draws: &[DrawRec]) -> Result<GpuPlan, String> {
             Ok(table) => {
                 *done += draws.len();
                 *total += table.px.len();
-                if *total > 16_000_000 || tables.len() >= 64 { return Err("streamed tile table budget".into()); }
+                if *total > TOTAL_TABLES || tables.len() >= MAX_CHUNKS { return Err("streamed tile table budget".into()); }
                 tables.push(table);
                 if *done > 0 {
                     let ratio = all_len as f64 / *done as f64;
-                    if (tables.len() as f64 * ratio) > 64.0 || (*total as f64 * ratio) > 15_200_000.0 {
+                    if (tables.len() as f64 * ratio) > MAX_CHUNKS as f64 || (*total as f64 * ratio) > TOTAL_TABLES as f64 * 0.95 {
                         return Err("streamed tile table budget".into());
                     }
                 }
@@ -1884,7 +1896,11 @@ fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<Image, String> {
     let mut bins=vec![Vec::<u32>::new();tx*ty];
     let mut table=vec![[0.0;4];tx*ty];
     let mut references=0usize;
+    // pattern-image texels in this table (their own budget, CHUNK_IMAGES)
+    let mut image_texels=0usize;
     let words=|v:[u32;4]| v.map(f32::from_bits);
+    // one copy per distinct image: inputs that share a mip chain (one node connected several
+    // times, identical uniform expansions) share their texels
     let mut packed=std::collections::HashMap::new();
     for &(src,kind,image_flags,c,sz,rot,suppl,op,bm,weight) in draws {
         if !c.iter().chain(sz.iter()).all(|x|x.is_finite()) || sz.contains(&0.0) || !rot.is_finite() { continue; }
@@ -1917,14 +1933,16 @@ fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<Image, String> {
                 (texels.log2().round().max(0.0) as usize).min(chain.len()-1)
             } else {0};
             let img=&chain[level];
-            let offset=if let Some(&offset)=packed.get(&(index,level)) {offset} else {
-                if table.len()+references+img.px.len()>4_000_000 {return Err("image packing budget".into());}
+            let key=(std::sync::Arc::as_ptr(chain) as usize,level);
+            let offset=if let Some(&offset)=packed.get(&key) {offset} else {
+                if image_texels+img.px.len()>CHUNK_IMAGES {return Err("image packing budget".into());}
                 if img.px.iter().flatten().any(|x|!x.is_finite() || x.abs()>65536.0) {
                     return Err("non-finite or excessive image texel".into());
                 }
                 let offset=table.len() as u32;
                 table.extend(img.px.iter().map(|p|if img.color {*p} else {Image::gray(p[0])}));
-                packed.insert((index,level),offset);
+                image_texels+=img.px.len();
+                packed.insert(key,offset);
                 offset
             };
             image_desc=[offset,img.w as u32,img.h as u32,ctx.input_formats[index]|((img.color as u32)<<4)|(filter<<8)];
@@ -1974,7 +1992,7 @@ fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<Image, String> {
                 }
             }
             for y in t/16..=b/16 {for x in l/16..=r/16 {bins[y*tx+x].push(offset); references+=1;}}
-            if table.len()+references>4_000_000 {return Err("tile table budget".into());}
+            if table.len()-image_texels+references>CHUNK_TABLE {return Err("tile table budget".into());}
             Ok(())
         };
         if let Some((r,t))=ctx.roi {

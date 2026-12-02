@@ -2017,6 +2017,11 @@ impl<'p> Runtime<'p> {
             Ok(p)=>p,
             Err(why)=> {self.node_vars=vars; return fallback(&why);}
         };
+        // a table with a large pattern image can pass one storage binding: CPU, before uploads
+        if plan.tables.iter().any(|t| !self.gpu.as_ref().unwrap().fits(t.w.max(1), 1)) {
+            self.node_vars=vars;
+            return fallback("FX-Map table exceeds one GPU storage binding");
+        }
         let g=self.gpu.as_mut().unwrap();
         // Two temporary uploads share the existing image-buffer mechanism. The background
         // retains the CPU's resize and initial quantization semantics.
