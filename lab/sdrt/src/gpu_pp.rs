@@ -1221,6 +1221,140 @@ pub struct Shader {
     pub moved: Vec<usize>,
 }
 
+/// A control-flow shader's declarations and body with less for the driver to do, nothing else
+/// changed: validity flags (`v<k>_<c>`, `wv<k>`) that no runtime check reads are dropped with
+/// their assignments, and registers (`m<k>_<c>`, `w<k>`) assigned once, at the top level of
+/// `main`, become typed `let`s where they are computed, SSA values instead of function variables
+/// the driver has to promote (cream-leather-01 node 720: 66,802 flags none of which was read,
+/// 52,594 single top-level assignments, 353k lines the NVIDIA compiler had not finished after 15
+/// minutes). Every expression keeps its text and order.
+fn compact_flow(decls: &BTreeMap<String, &'static str>, body: &str) -> (String, String) {
+    fn is_flag(name: &str) -> bool {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if let Some(r) = name.strip_prefix("wv") {
+            return digits(r);
+        }
+        name.strip_prefix('v').and_then(|r| r.split_once('_')).is_some_and(|(a, b)| digits(a) && digits(b))
+    }
+    fn is_register(name: &str) -> bool {
+        (name.starts_with('m') || (name.starts_with('w') && !name.starts_with("wv"))) && name[1..].bytes().next().is_some_and(|b| b.is_ascii_digit())
+    }
+    // `name=expr` with name a declared variable (not `==`, `<=`, ...)
+    fn assignment<'a>(st: &'a str, decls: &BTreeMap<String, &'static str>) -> Option<(&'a str, &'a str)> {
+        let (lhs, rhs) = st.split_once('=')?;
+        if rhs.starts_with('=') || lhs.ends_with(['!', '<', '>']) || !decls.contains_key(lhs) {
+            return None;
+        }
+        Some((lhs, rhs))
+    }
+    let statements = |line: &str| -> Option<Vec<String>> {
+        let t = line.trim();
+        (t.ends_with(';') && !t.contains('{') && !t.contains('}')).then(|| t.split(';').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
+    };
+    // names read anywhere (flags only count outside their own assignments), assignment counts
+    // and whether every assignment of a name is at the top level
+    let mut read = std::collections::HashSet::new();
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    let mut top: HashMap<&str, bool> = HashMap::new();
+    let mut depth = 0i64;
+    for line in body.lines() {
+        let mut scan = |text: &str| {
+            for id in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                if !id.is_empty() {
+                    read.insert(id.to_string());
+                }
+            }
+        };
+        match statements(line) {
+            Some(sts) => {
+                for st in &sts {
+                    match assignment(st, decls) {
+                        Some((lhs, rhs)) => {
+                            let name = decls.get_key_value(lhs).unwrap().0.as_str();
+                            *count.entry(name).or_default() += 1;
+                            *top.entry(name).or_insert(true) &= depth == 0;
+                            if !is_flag(lhs) {
+                                scan(rhs);
+                            }
+                        }
+                        None => scan(st),
+                    }
+                }
+            }
+            None => scan(line),
+        }
+        depth += line.matches('{').count() as i64 - line.matches('}').count() as i64;
+    }
+    // research: SDRT_PP_COMPACT=flags,let,alias selects the parts (default all). Nothing moves:
+    // reordering arithmetic changes which products the NVIDIA compiler fuses into its additions
+    // (meanns node 3815: pure lets sunk to their first use gave other bits)
+    let part = |p: &str| crate::envc::var("SDRT_PP_COMPACT").map_or(true, |v| v.split(',').any(|x| x == p));
+    let (p_flags, p_let, p_alias) = (part("flags"), part("let"), part("alias"));
+    let dead = |name: &str| p_flags && is_flag(name) && !read.contains(name);
+    let bound = |name: &str| p_let && is_register(name) && count.get(name) == Some(&1) && top.get(name) == Some(&true);
+    let ident = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !s.as_bytes()[0].is_ascii_digit();
+    // top-level copies `let a=b` of a single-assignment value: later uses read b (renaming)
+    let mut alias: HashMap<String, String> = HashMap::new();
+    let rename = |line: &str, alias: &HashMap<String, String>| -> String {
+        if alias.is_empty() {
+            return line.to_string();
+        }
+        let mut s = String::with_capacity(line.len());
+        let mut tok = String::new();
+        for ch in line.chars().chain(std::iter::once('\0')) {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                tok.push(ch);
+                continue;
+            }
+            if !tok.is_empty() {
+                s += alias.get(&tok).map_or(tok.as_str(), String::as_str);
+                tok.clear();
+            }
+            if ch != '\0' {
+                s.push(ch);
+            }
+        }
+        s
+    };
+    let mut out = String::with_capacity(body.len());
+    let mut depth = 0i64;
+    for line in body.lines() {
+        let line = rename(line, &alias);
+        let line = line.as_str();
+        match statements(line) {
+            Some(sts) => {
+                let indent = &line[..line.len() - line.trim_start().len()];
+                let mut kept: Vec<String> = Vec::new();
+                for st in &sts {
+                    match assignment(st, decls) {
+                        Some((lhs, _)) if dead(lhs) => {}
+                        Some((lhs, rhs)) if p_alias && depth == 0 && bound(lhs) && ident(rhs) => {
+                            alias.insert(lhs.to_string(), rhs.to_string());
+                        }
+                        Some((lhs, rhs)) if depth == 0 && bound(lhs) => kept.push(format!("let {lhs}:{}={rhs}", decls[lhs])),
+                        // `let p=m` (a predicate naming a register): a copy too
+                        _ if p_alias && depth == 0 && st.starts_with("let ") && st.split_once('=').is_some_and(|(l, r)| ident(l[4..].trim()) && ident(r) && !r.starts_with("true") && !r.starts_with("false")) => {
+                            let (l, r) = st.split_once('=').unwrap();
+                            alias.insert(l[4..].trim().to_string(), r.to_string());
+                        }
+                        _ => kept.push(st.clone()),
+                    }
+                }
+                if !kept.is_empty() {
+                    out += &format!("{indent}{};\n", kept.join("; "));
+                }
+            }
+            None => {
+                out += line;
+                out.push('\n');
+            }
+        }
+        depth += line.matches('{').count() as i64 - line.matches('}').count() as i64;
+    }
+    let decls_text = decls.iter().filter(|(n, _)| !dead(n) && !bound(n)).map(|(name, ty)| format!("    var {name}:{ty};\n")).collect();
+    (decls_text, out)
+}
+
 pub fn compile(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Value, vars: &[(u16, Value)]) -> Result<Shader, String> {
     if f.ins.is_empty() || f.ins.len() > 65536 {
         return Err("PP shader size limit".into());
@@ -1344,6 +1478,11 @@ pub fn compile(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Val
         }
         let decls:String=g.decls.iter().map(|(name,ty)|format!("    var {name}:{ty};\n")).collect();
         let body=g.resolve(&g.body,&index);
+        // control flow: drop flags no check reads, bind single top-level assignments with let
+        // (SDRT_PP_NOCOMPACT=1: the plain form, research); the final store is part of the body
+        // the pass sees, so its operands follow any renaming
+        let compact=dynamic && crate::envc::var("SDRT_PP_NOCOMPACT").is_err();
+        let (decls,body)=if compact {compact_flow(&g.decls,&format!("{body}    store(k,{color});\n"))} else {(decls,format!("{body}    store(k,{color});\n"))};
         let initial_lines=g.resolve(&initial_lines,&index);
         // (the initial variable lines depend on the seed function's variables: not counted, so
         // the preflight and the post-seed compile agree)
@@ -1371,7 +1510,7 @@ pub fn compile(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Val
         let at = prelude.find("struct Config {").and_then(|s| prelude[s..].find("\n}").map(|e| s + e)).ok_or("prelude without Config")?;
         let base = format!("{}\n    lits: array<u32>, // PP per-node values (gpu_pp.rs Shader::lits){}", &prelude[..at], &prelude[at..]);
         let control=if dynamic {format!("var<private> variables:array<vec2<u32>,{}>;\n{}",g.var_ids.len().max(1),include_str!("gpu_control.wgsl"))} else {String::new()};
-        let text=format!("{base}\n{}\n{control}\n@compute @workgroup_size(8,8)\nfn main(@builtin(global_invocation_id) id:vec3<u32>) {{\n    let k=id.y*config.header.z+id.x;\n    if id.x>=config.header.z || k>=config.header.y {{return;}}\n    let pos=(vec2<f32>(id.xy)+vec2<f32>(0.5))/vec2<f32>(f32(config.header.z),f32(config.header.y/config.header.z));\n    rng=pixel_seed(config.header.w,pos);\n{decls}{initial_lines}{body}    store(k,{color});\n}}\n",include_str!("gpu_pp.wgsl"));
+        let text=format!("{base}\n{}\n{control}\n@compute @workgroup_size(8,8)\nfn main(@builtin(global_invocation_id) id:vec3<u32>) {{\n    let k=id.y*config.header.z+id.x;\n    if id.x>=config.header.z || k>=config.header.y {{return;}}\n    let pos=(vec2<f32>(id.xy)+vec2<f32>(0.5))/vec2<f32>(f32(config.header.z),f32(config.header.y/config.header.z));\n    rng=pixel_seed(config.header.w,pos);\n{decls}{initial_lines}{body}}}\n",include_str!("gpu_pp.wgsl"));
         return Ok(Shader {text,lits,flow:dynamic,moved});
     }
     unreachable!("the last pass returns")
