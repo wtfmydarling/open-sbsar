@@ -136,11 +136,23 @@ fn component(v: Value, c: usize) -> (u32, Kind) {
 /// Marks a per-node value in the generated text; resolved by `Compiler::resolve`.
 const TOKEN: char = '\u{1}';
 
+/// Every float product the generator emits rounded on its own (`barrier`), so the driver cannot
+/// fuse it into an addition: in segmented shaders (nodes that would otherwise run on the CPU,
+/// whose result this keeps closest to: meanns node 1721, 190/255 at most without, 0.15/255 with),
+/// and everywhere with the research switch SDRT_PP_BARRIER=1. Other shaders keep their form (their
+/// results unchanged; against Substance the two forms measured the same, meanns and
+/// mossy_forest_rock at 256²).
+fn pp_barrier() -> bool {
+    SEGMENTED.with(|s| s.get()) || crate::env_once!("SDRT_PP_BARRIER").is_ok_and(|v| v == "1")
+}
+
 thread_local! {
     /// The graph node being compiled (research switch SDRT_GPU_PIN=N:...; set by ops.rs).
     pub static NODE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     /// Its pixel count (the control-flow size limit grows with it; set by ops.rs).
     pub static PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The shader being generated is split into segments (`compile`).
+    static SEGMENTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What the control-flow form knows about a register component (or whole value) at a point of
@@ -904,6 +916,7 @@ impl Compiler<'_> {
                 let t = match i.op {
                     18 => format!("({a}+{b})"),
                     19 => format!("({a}-{b})"),
+                    20 if rk == Kind::F && pp_barrier() => format!("barrier(({a}*{b}))"),
                     20 => format!("({a}*{b})"),
                     21 if rk == Kind::I => format!("int_div({a},{b})"),
                     21 => format!("({a}/{b})"),
@@ -957,7 +970,7 @@ impl Compiler<'_> {
                 for j in 0..n {
                     let x = castk(&self.comp(a, j)?, rk);
                     let y = castk(&self.comp(b, j)?, rk);
-                    sum = format!("({sum}+({}*{}))", x.text, y.text);
+                    sum = if rk == Kind::F && pp_barrier() { format!("({sum}+barrier(({}*{})))", x.text, y.text) } else { format!("({sum}+({}*{}))", x.text, y.text) };
                     terms.push((x, y));
                 }
                 let all: Vec<&K> = terms.iter().flat_map(|(x, y)| [&x.konst, &y.konst]).collect();
@@ -1047,7 +1060,7 @@ impl Compiler<'_> {
                 if konst.is_none() {
                     chain = self.arith(&[&rho]);
                 }
-                (format!("({}*{}({}))", rho.text, if c == 0 { "cos" } else { "sin" }, th.text), Kind::F, konst)
+                (if pp_barrier() { format!("barrier(({}*{}({})))", rho.text, if c == 0 { "cos" } else { "sin" }, th.text) } else { format!("({}*{}({}))", rho.text, if c == 0 { "cos" } else { "sin" }, th.text) }, Kind::F, konst)
             }
             47 => {
                 let a = self.comp(arg(0)?, c)?;
@@ -1069,7 +1082,7 @@ impl Compiler<'_> {
                 let x = castk(&a, Kind::F);
                 self.pin_use(&x, Use::Plain);
                 chain = self.arith(&[&x]);
-                (format!("({}*random_draw())", x.text), Kind::F, None)
+                (if pp_barrier() { format!("barrier(({}*random_draw()))", x.text) } else { format!("({}*random_draw())", x.text) }, Kind::F, None)
             }
             51 | 52 if self.dynamic => {
                 let slot=arg(1)?;let filter=i.ops.get(2).copied().unwrap_or(0);let pt=arg(0)?;
@@ -1219,6 +1232,11 @@ pub struct Shader {
     pub flow: bool,
     /// value ids (generation order) read from the buffer, in buffer order (research dumps)
     pub moved: Vec<usize>,
+    /// a control-flow shader too large for one pipeline: its segments, run in order over bands
+    /// of rows (`segment_flow`; `text` is then their concatenation, for dumps), with
+    /// `PP_STATE_BINDING` standing for the state buffer's binding, and the state words per pixel
+    pub segments: Vec<String>,
+    pub stride: usize,
 }
 
 /// A control-flow shader's declarations and body with less for the driver to do, nothing else
@@ -1355,7 +1373,307 @@ fn compact_flow(decls: &BTreeMap<String, &'static str>, body: &str) -> (String, 
     (decls_text, out)
 }
 
+/// Top-level `let`s whose expression reads no mutable state moved down to just before their first
+/// use, in segmented shaders (their products rounded on their own: no fusion to preserve; see
+/// compact_flow). The generator computes side-effect-free registers in advance, where they all
+/// stay live at once (cream-leather-01 node 720: 2,463 values per pixel; sunk: 18), which a
+/// segment would otherwise load and store. A let reading a name assigned at or after its own
+/// position stays (a loop recomputes registers: meanns), as do reads of variables (var_*), the
+/// random stream and loop counters. Relative order is kept where statements land together.
+fn sink_pure(body: &str) -> String {
+    let mut units: Vec<Vec<&str>> = Vec::new();
+    let mut depth = 0i64;
+    for line in body.lines() {
+        if depth == 0 {
+            units.push(Vec::new());
+        }
+        units.last_mut().unwrap().push(line);
+        depth += line.matches('{').count() as i64 - line.matches('}').count() as i64;
+    }
+    let idents = |text: &str| -> Vec<String> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|t| !t.is_empty() && !t.as_bytes()[0].is_ascii_digit()).map(String::from).collect()
+    };
+    let impure = |expr: &str| ["var_", "variables", "rng", "random_draw", "iterations"].iter().any(|s| expr.contains(s));
+    let mut def: Vec<Option<String>> = Vec::with_capacity(units.len());
+    let mut reads: Vec<Vec<String>> = Vec::with_capacity(units.len());
+    for u in &units {
+        let t = u[0].trim();
+        let pure_let = (u.len() == 1 && t.starts_with("let ") && t.ends_with(';') && t.matches(';').count() == 1)
+            .then(|| t[4..t.len() - 1].split_once('='))
+            .flatten()
+            .filter(|(_, e)| !impure(e) && !e.starts_with('='));
+        match pure_let {
+            Some((lhs, expr)) => {
+                def.push(Some(lhs.split(':').next().unwrap().trim().to_string()));
+                reads.push(idents(expr));
+            }
+            None => {
+                def.push(None);
+                reads.push(u.iter().flat_map(|l| idents(l)).collect());
+            }
+        }
+    }
+    let n = units.len();
+    // the last unit assigning each name (`x=...`, `x+=...`, `x[i]=...`)
+    let mut last_assign: HashMap<String, usize> = HashMap::new();
+    for (i, u) in units.iter().enumerate() {
+        for line in u {
+            for st in line.split(';') {
+                let st = st.trim().trim_start_matches(['{', '}']).trim();
+                let st = st.rsplit_once('{').map_or(st, |(_, r)| r.trim());
+                if st.starts_with("let ") {
+                    continue;
+                }
+                if let Some((lhs, rhs)) = st.split_once('=') {
+                    let lhs = lhs.split('[').next().unwrap().trim().trim_end_matches(['+', '-', '*', '/', '%', '&', '|', '^']);
+                    if !rhs.starts_with('=') && !lhs.ends_with(['!', '<', '>']) && !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        last_assign.insert(lhs.to_string(), i);
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        if def[i].is_some() && reads[i].iter().any(|r| last_assign.get(r).is_some_and(|&a| a >= i)) {
+            def[i] = None;
+        }
+    }
+    let mut users: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, r) in reads.iter().enumerate() {
+        for id in r {
+            users.entry(id.as_str()).or_default().push(i);
+        }
+    }
+    // from the end: a pure unit lands just before its first (already placed) reader
+    let mut key: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    for i in (0..n).rev() {
+        let Some(name) = &def[i] else { continue };
+        let first = users.get(name.as_str()).into_iter().flatten().filter(|&&j| j > i).map(|&j| key[j]).fold(f64::INFINITY, f64::min);
+        if first.is_finite() {
+            key[i] = first - 1e-6 * (n - i) as f64;
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| key[a].total_cmp(&key[b]));
+    let mut out = String::with_capacity(body.len());
+    for i in order {
+        for line in &units[i] {
+            out += line;
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// A control-flow body too large for one pipeline (the NVIDIA compiler's time grows with the
+/// square of the function: cream-leather-01 node 720, 140,621 lines after compact_flow, slices of
+/// 2%, 5%, 10% compiled in 2.8, 13.4, 53 s) split at top-level statements into segments of about
+/// `target` lines, each its own shader run in order over the same pixels. A segment's live values
+/// (defined before its first statement and read at or after it), the variable slots and the
+/// random stream pass to the next through a per-pixel state buffer as u32 words (bit copies).
+/// Statements keep their order and text: nothing is reordered (see compact_flow). Returns the
+/// segments' main-function bodies (loads, statements, stores; the first one starts with the
+/// initial lines, the last one ends with the output store) and the state words per pixel.
+/// Values whose type the text does not give fail the split (the node stays on the CPU).
+fn segment_flow(decls: &BTreeMap<String, &'static str>, initial_lines: &str, body: &str, nvars: usize, target: usize) -> Result<(Vec<String>, usize), String> {
+    // top-level units: a line, or a block with its nested lines
+    let mut units: Vec<Vec<&str>> = Vec::new();
+    let mut depth = 0i64;
+    for line in body.lines() {
+        if depth == 0 {
+            units.push(Vec::new());
+        }
+        units.last_mut().unwrap().push(line);
+        depth += line.matches('{').count() as i64 - line.matches('}').count() as i64;
+    }
+    let idents = |text: &str| -> Vec<String> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|t| !t.is_empty() && !t.as_bytes()[0].is_ascii_digit()).map(String::from).collect()
+    };
+    // names a top-level unit defines (let / inline var), with their WGSL type
+    let mut types: HashMap<String, (&'static str, bool)> = HashMap::new(); // name -> (type, is let)
+    for (name, ty) in decls {
+        types.insert(name.clone(), (ty, false));
+    }
+    let n = units.len();
+    let mut first_def: HashMap<String, usize> = HashMap::new();
+    let mut last_use: HashMap<String, usize> = HashMap::new();
+    for (i, u) in units.iter().enumerate() {
+        // top-level declarations (a line can hold several statements)
+        if u.len() == 1 {
+            for st in u[0].split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                let decl = st.strip_prefix("let ").map(|r| (r, true)).or_else(|| st.strip_prefix("var ").map(|r| (r, false)));
+                let Some((rest, is_let)) = decl else { continue };
+                let lhs = rest.split_once('=').map_or(rest, |(l, _)| l);
+                let (name, ty) = match lhs.split_once(':') {
+                    Some((nm, ty)) => (nm.trim(), ty.trim()),
+                    None => (lhs.trim(), ""),
+                };
+                let ty: &'static str = match ty {
+                    "f32" => "f32",
+                    "i32" => "i32",
+                    "u32" => "u32",
+                    "bool" => "bool",
+                    "vec4<u32>" => "vec4<u32>",
+                    "" if name.starts_with('p') && is_let => "bool",
+                    "" if name.starts_with("last") && !is_let => "vec4<u32>",
+                    "" if name.starts_with("iterations") && !is_let => "u32",
+                    _ => return Err(format!("segment: value {name} of unknown type")),
+                };
+                types.insert(name.to_string(), (ty, is_let));
+                first_def.entry(name.to_string()).or_insert(i);
+            }
+        }
+        for line in u {
+            for id in idents(line) {
+                // a declared variable counts as defined at its first appearance
+                if types.get(&id).is_some_and(|(_, l)| !l) {
+                    first_def.entry(id.clone()).or_insert(i);
+                }
+                last_use.insert(id, i);
+            }
+        }
+    }
+    let words = |ty: &str| if ty == "vec4<u32>" { 4 } else { 1 };
+    // live across a cut before unit c: defined before c, read at or after c
+    let live_at = |c: usize| -> Vec<&String> {
+        let mut v: Vec<&String> = first_def.iter().filter(|&(name, &d)| d < c && last_use.get(name).is_some_and(|&u| u >= c)).map(|(name, _)| name).collect();
+        v.sort();
+        v
+    };
+    // cuts: after about `target` lines, at the unit with the fewest live words within ±25%
+    let lines_of: Vec<usize> = units.iter().map(Vec::len).collect();
+    let total: usize = lines_of.iter().sum();
+    let nseg = total.div_ceil(target).max(1);
+    let mut prefix = vec![0usize; n + 1];
+    for i in 0..n {
+        prefix[i + 1] = prefix[i] + lines_of[i];
+    }
+    // live words at every boundary by a sweep over (first_def, last_use) intervals
+    let mut ev = vec![0i64; n + 2];
+    for (name, &d) in &first_def {
+        if let Some(&u) = last_use.get(name) {
+            if u > d {
+                let w = words(types[name].0) as i64;
+                ev[d + 1] += w;
+                ev[u + 1] -= w;
+            }
+        }
+    }
+    let mut live_words = vec![0i64; n + 1];
+    let mut acc = 0;
+    for c in 0..=n {
+        acc += ev[c];
+        live_words[c] = acc;
+    }
+    let mut cuts = vec![0usize];
+    for s in 1..nseg {
+        let want = total * s / nseg;
+        let lo = prefix.partition_point(|&p| p < want.saturating_sub(target / 4)).max(cuts.last().unwrap() + 1);
+        let hi = prefix.partition_point(|&p| p <= want + target / 4).min(n);
+        if lo >= hi {
+            continue;
+        }
+        let c = (lo..hi).min_by_key(|&c| live_words[c]).unwrap();
+        cuts.push(c);
+    }
+    cuts.push(n);
+    cuts.dedup();
+    let state_base = 1 + 2 * nvars; // rng, then the variable slots
+    let mut stride = state_base;
+    let mut segments = Vec::new();
+    let encode = |name: &str, ty: &str| -> Vec<String> {
+        match ty {
+            "f32" | "i32" => vec![format!("bitcast<u32>({name})")],
+            "u32" => vec![name.to_string()],
+            "bool" => vec![format!("select(0u,1u,{name})")],
+            _ => (0..4).map(|j| format!("{name}[{j}u]")).collect(),
+        }
+    };
+    let decode = |w: &[String], ty: &str| -> String {
+        match ty {
+            "f32" => format!("bitcast<f32>({})", w[0]),
+            "i32" => format!("bitcast<i32>({})", w[0]),
+            "u32" => w[0].clone(),
+            "bool" => format!("({}!=0u)", w[0]),
+            _ => format!("vec4<u32>({})", w.join(",")),
+        }
+    };
+    for s in 0..cuts.len() - 1 {
+        let (a, b) = (cuts[s], cuts[s + 1]);
+        let mut text = String::new();
+        let used: std::collections::HashSet<String> = units[a..b].iter().flatten().flat_map(|l| idents(l)).collect();
+        // loads
+        if s == 0 {
+            text += initial_lines;
+        } else {
+            text += "    rng=pp_state[st];\n";
+            for v in 0..nvars {
+                text += &format!("    variables[{v}u]=vec2<u32>(pp_state[st+{}u],pp_state[st+{}u]);\n", 1 + 2 * v, 2 + 2 * v);
+            }
+        }
+        let live_in = if s == 0 { vec![] } else { live_at(a) };
+        let mut off = state_base;
+        let mut loaded = std::collections::HashSet::new();
+        for name in &live_in {
+            let (ty, is_let) = types[*name];
+            let w: Vec<String> = (0..words(ty)).map(|j| format!("pp_state[st+{}u]", off + j)).collect();
+            off += words(ty);
+            text += &format!("    {} {name}:{ty}={};\n", if is_let { "let" } else { "var" }, decode(&w, ty));
+            loaded.insert((*name).clone());
+        }
+        stride = stride.max(off);
+        // declared variables this segment uses, not loaded: fresh, as at the start of main
+        // (not those compact_flow bound with let)
+        for (name, ty) in decls {
+            if used.contains(name) && !loaded.contains(name) && types.get(name).is_some_and(|(_, l)| !l) {
+                text += &format!("    var {name}:{ty};\n");
+            }
+        }
+        for u in &units[a..b] {
+            for line in u {
+                text += line;
+                text.push('\n');
+            }
+        }
+        // stores
+        if b < n {
+            text += "    pp_state[st]=rng;\n";
+            for v in 0..nvars {
+                text += &format!("    pp_state[st+{}u]=variables[{v}u].x; pp_state[st+{}u]=variables[{v}u].y;\n", 1 + 2 * v, 2 + 2 * v);
+            }
+            let mut off = state_base;
+            for name in live_at(b) {
+                let ty = types[name].0;
+                for (j, e) in encode(name, ty).into_iter().enumerate() {
+                    text += &format!("    pp_state[st+{}u]={e};\n", off + j);
+                }
+                off += words(ty);
+            }
+            stride = stride.max(off);
+        }
+        segments.push(text);
+    }
+    Ok((segments, stride))
+}
+
+/// The WGSL of a pixel processor's function. A control-flow shader too large for one pipeline is
+/// generated again with every float product rounded on its own (`pp_barrier`), its pure
+/// statements sunk to their first use (`sink_pure`) and split into segments (`segment_flow`).
 pub fn compile(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Value, vars: &[(u16, Value)]) -> Result<Shader, String> {
+    match compile_inner(f, input, vp, vars) {
+        Err(e) if e == SEGMENT_AGAIN => {
+            SEGMENTED.with(|s| s.set(true));
+            let r = compile_inner(f, input, vp, vars);
+            SEGMENTED.with(|s| s.set(false));
+            r
+        }
+        r => r,
+    }
+}
+
+const SEGMENT_AGAIN: &str = "(generate the segmented form)";
+
+fn compile_inner(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Value, vars: &[(u16, Value)]) -> Result<Shader, String> {
     if f.ins.is_empty() || f.ins.len() > 65536 {
         return Err("PP shader size limit".into());
     }
@@ -1487,6 +1805,7 @@ pub fn compile(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Val
         // (the initial variable lines depend on the seed function's variables: not counted, so
         // the preflight and the post-seed compile agree)
         let flow_lines=if dynamic {decls.lines().count()+body.lines().count()} else {0};
+        let mut limit=usize::MAX;
         if dynamic {
             // Each register component is computed in one place; copies come only from runtime
             // checks of components computed on some paths (sequences of whole values below
@@ -1497,11 +1816,11 @@ pub fn compile(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Val
             // compilation against hours of interpretation)
             const FLOW_LIMIT: usize = 20_000;
             let scale = (PIXELS.with(|p| p.get()) as f64 / (1u64 << 20) as f64).sqrt().clamp(1.0, 8.0);
-            let limit = crate::envc::var("SDRT_GPU_FLOW_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or((FLOW_LIMIT as f64 * scale) as usize);
+            limit = crate::envc::var("SDRT_GPU_FLOW_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or((FLOW_LIMIT as f64 * scale) as usize);
             if crate::envc::var("SDRT_GPU_LOG").is_ok() {
                 eprintln!("GPU PP control flow: {flow_lines} WGSL lines (limit {limit}, {} pixels)", PIXELS.with(|p| p.get()));
             }
-            if flow_lines > limit {
+            if flow_lines > limit && (!compact || crate::envc::var("SDRT_PP_NOSEGMENT").is_ok()) {
                 return Err(format!("PP control-flow shader too large ({flow_lines} lines)"));
             }
         }
@@ -1510,8 +1829,33 @@ pub fn compile(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Val
         let at = prelude.find("struct Config {").and_then(|s| prelude[s..].find("\n}").map(|e| s + e)).ok_or("prelude without Config")?;
         let base = format!("{}\n    lits: array<u32>, // PP per-node values (gpu_pp.rs Shader::lits){}", &prelude[..at], &prelude[at..]);
         let control=if dynamic {format!("var<private> variables:array<vec2<u32>,{}>;\n{}",g.var_ids.len().max(1),include_str!("gpu_control.wgsl"))} else {String::new()};
+        if flow_lines > limit {
+            if !SEGMENTED.with(|s| s.get()) {
+                return Err(SEGMENT_AGAIN.into());
+            }
+            // segments: about 2,500 lines each (a few seconds of compilation, compiled in parallel)
+            let target = crate::envc::var("SDRT_PP_SEGMENT_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
+            let body = sink_pure(&body);
+            let (parts, stride) = segment_flow(&g.decls, &initial_lines, &body, g.var_ids.len().max(1), target)?;
+            let last = parts.len() - 1;
+            let segments: Vec<String> = parts
+                .into_iter()
+                .enumerate()
+                .map(|(i, part)| {
+                    format!(
+                        "{base}\n{}\n{control}\n@group(0) @binding(PP_STATE_BINDING) var<storage, read_write> pp_state: array<u32>;\n@compute @workgroup_size(8,8)\nfn main(@builtin(global_invocation_id) id:vec3<u32>) {{\n    if id.y>=bitcast<u32>(config.parameters[0].y) {{return;}}\n    let gy=id.y+bitcast<u32>(config.parameters[0].x);\n    let k=gy*config.header.z+id.x;\n    if id.x>=config.header.z || k>=config.header.y {{return;}}\n    let pos=(vec2<f32>(vec2<u32>(id.x,gy))+vec2<f32>(0.5))/vec2<f32>(f32(config.header.z),f32(config.header.y/config.header.z));\n    let st=(id.y*config.header.z+id.x)*{stride}u;\n{}{part}}}\n",
+                        include_str!("gpu_pp.wgsl"),
+                        if i == 0 { "    rng=pixel_seed(config.header.w,pos);\n" } else { "" },
+                    )
+                })
+                .collect();
+            if crate::envc::var("SDRT_GPU_LOG").is_ok() {
+                eprintln!("GPU PP control flow: {} segments (last {last}), {stride} state words per pixel", segments.len());
+            }
+            return Ok(Shader { text: segments.concat(), lits, flow: dynamic, moved, segments, stride });
+        }
         let text=format!("{base}\n{}\n{control}\n@compute @workgroup_size(8,8)\nfn main(@builtin(global_invocation_id) id:vec3<u32>) {{\n    let k=id.y*config.header.z+id.x;\n    if id.x>=config.header.z || k>=config.header.y {{return;}}\n    let pos=(vec2<f32>(id.xy)+vec2<f32>(0.5))/vec2<f32>(f32(config.header.z),f32(config.header.y/config.header.z));\n    rng=pixel_seed(config.header.w,pos);\n{decls}{initial_lines}{body}}}\n",include_str!("gpu_pp.wgsl"));
-        return Ok(Shader {text,lits,flow:dynamic,moved});
+        return Ok(Shader {text,lits,flow:dynamic,moved,segments:vec![],stride:0});
     }
     unreachable!("the last pass returns")
 }

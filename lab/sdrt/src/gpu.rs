@@ -150,6 +150,8 @@ pub struct Gpu {
     pub reloads: usize,
     /// pipeline layouts of PP shaders with separately bound inputs, by input count
     separate_layouts: HashMap<usize, wgpu::PipelineLayout>,
+    /// pipeline layouts of PP segments (inputs, then the state buffer), by input count
+    segment_layouts: HashMap<usize, wgpu::PipelineLayout>,
 }
 impl Gpu {
     pub fn new() -> Result<Self, String> {
@@ -283,6 +285,7 @@ impl Gpu {
             spills: 0,
             reloads: 0,
             separate_layouts: HashMap::new(),
+            segment_layouts: HashMap::new(),
         })
     }
 
@@ -766,6 +769,171 @@ impl Gpu {
         let packed = total.max(16) <= limits.max_storage_buffer_binding_size as u64 && total.max(16) <= limits.max_buffer_size;
         let separate = 4 + distinct.len() as u32 <= limits.max_storage_buffers_per_shader_stage.min(limits.max_bindings_per_bind_group);
         packed || separate
+    }
+
+    /// A PP shader split into segments (gpu_pp.rs segment_flow): every segment, in order, over
+    /// bands of rows, passing each pixel's state through a buffer; the last one writes the node's
+    /// output. Inputs are bound one per binding (options.z 2), the state buffer after them.
+    /// Segment pipelines missing from the cache are compiled in parallel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_segments(&mut self, id: usize, w: usize, h: usize, color: bool, format: u32, config: &[u32; 40], segments: &[String], lits: &[u32], stride: usize, pp_inputs: &[(Option<usize>, u32)]) -> Result<(), String> {
+        let limits = self.device.limits();
+        let mut distinct: Vec<usize> = Vec::new();
+        for &(k, _) in pp_inputs {
+            if let Some(k) = k {
+                if !distinct.contains(&k) {
+                    distinct.push(k);
+                }
+            }
+        }
+        let m = distinct.len();
+        let bindings = 5 + m as u32;
+        if bindings > limits.max_storage_buffers_per_shader_stage.min(limits.max_bindings_per_bind_group) {
+            return Err("PP segments: inputs exceed the storage buffers per shader stage".into());
+        }
+        let count = w.checked_mul(h).ok_or("GPU image size overflow")?;
+        let bytes = (count as u64) * 16;
+        if bytes > limits.max_storage_buffer_binding_size as u64 || bytes > limits.max_buffer_size {
+            return Err(format!("GPU buffer limits exceeded for {w}x{h}"));
+        }
+        // rows per band: the state buffer within 256 MiB and one binding, a multiple of 8
+        let row_bytes = (w * stride.max(1) * 4) as u64;
+        let cap = (256u64 << 20).min(limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let rows = (((cap / row_bytes) as usize) / 8 * 8).clamp(8, h.next_multiple_of(8));
+        if row_bytes * rows as u64 > limits.max_storage_buffer_binding_size as u64 {
+            return Err("PP segments: one band of state exceeds a storage binding".into());
+        }
+        // pipelines: the separate-input form of each segment, the state binding after the inputs
+        let sources: Vec<String> = segments
+            .iter()
+            .map(|s| separate_inputs_source(s, m).map(|t| t.replace("PP_STATE_BINDING", &(4 + m).to_string())))
+            .collect::<Result<_, _>>()?;
+        if !self.segment_layouts.contains_key(&m) {
+            let entries: Vec<_> = (0..bindings)
+                .map(|binding| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: binding != 3 && binding != 4 + m as u32 }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                })
+                .collect();
+            let bind_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("PP segment"), entries: &entries });
+            let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("PP segment"), bind_group_layouts: &[Some(&bind_layout)], immediate_size: 0 });
+            self.segment_layouts.insert(m, layout);
+        }
+        let missing: Vec<&String> = sources.iter().filter(|s| !self.pp.contains_key(s.as_str())).collect();
+        if !missing.is_empty() {
+            let start = std::time::Instant::now();
+            let layout = &self.segment_layouts[&m];
+            let device = &self.device;
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(missing.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let built: Vec<Result<(String, wgpu::ComputePipeline), String>> = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..threads)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut out = Vec::new();
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(src) = missing.get(i) else { break };
+                                let scope_guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("PP segment"), source: wgpu::ShaderSource::Wgsl(src.as_str().into()) });
+                                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                                    label: Some("PP segment"),
+                                    layout: Some(layout),
+                                    module: &module,
+                                    entry_point: Some("main"),
+                                    compilation_options: Default::default(),
+                                    cache: None,
+                                });
+                                out.push(match pollster::block_on(scope_guard.pop()) {
+                                    Some(e) => Err(e.to_string()),
+                                    None => Ok(((*src).clone(), pipeline)),
+                                });
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                workers.into_iter().flat_map(|t| t.join().unwrap_or_else(|_| vec![Err("PP segment compilation panicked".into())])).collect()
+            });
+            for r in built {
+                let (src, pipeline) = r?;
+                self.pp.insert(src, Arc::new(pipeline));
+            }
+            if std::env::var("SDRT_GPU_LOG").is_ok() {
+                eprintln!("GPU: {} PP segment pipelines for node {id} created in {:.1} s ({threads} threads)", missing.len(), start.elapsed().as_secs_f64());
+            }
+        }
+        self.pin(&distinct)?;
+        let mut descriptors = Vec::<[u32; 4]>::new();
+        for &(k, fmt) in pp_inputs {
+            match k {
+                Some(k) => {
+                    let im = &self.images[&k];
+                    descriptors.push([im.w as u32, im.h as u32, fmt, u32::from(im.color)]);
+                    descriptors.push([distinct.iter().position(|&d| d == k).unwrap() as u32, 0, 0, 0]);
+                }
+                None => descriptors.extend([[0; 4]; 2]),
+            }
+        }
+        descriptors.resize(descriptors.len().max(1), [0; 4]);
+        let desc_buf = Arc::new(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("PP input descriptors"),
+            contents: bytemuck::cast_slice(&descriptors),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        }));
+        let inputs: Vec<Arc<wgpu::Buffer>> = distinct.iter().map(|&k| self.buffer_of(k)).collect::<Result<_, _>>()?;
+        let out = self.get_buffer(bytes, "output");
+        let state = self.get_buffer(row_bytes * rows as u64, "PP segment state");
+        let mut config = *config;
+        config[1] = count as u32;
+        config[2] = w as u32;
+        config[16] = format;
+        config[17] = u32::from(color);
+        config[18] = 2;
+        config[19] = pp_inputs.len() as u32;
+        let mut row0 = 0;
+        while row0 < h {
+            let band = rows.min(h - row0);
+            config[20] = row0 as u32;
+            config[21] = band as u32;
+            let mut words = config.to_vec();
+            words.extend_from_slice(lits);
+            words.resize((words.len() + 1).next_multiple_of(4), 0);
+            let (params, _) = self.get_params_buffer(&words);
+            for src in &sources {
+                let pipeline = self.pp[src.as_str()].clone();
+                let layout = pipeline.get_bind_group_layout(0);
+                let buffers: Vec<&wgpu::Buffer> = [&params, self.dummy.as_ref(), desc_buf.as_ref(), out.as_ref()]
+                    .into_iter()
+                    .chain(inputs.iter().map(|b| b.as_ref()))
+                    .chain(std::iter::once(state.as_ref()))
+                    .collect();
+                let entries: Vec<_> = buffers.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
+                let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("PP segment"), layout: &layout, entries: &entries });
+                {
+                    let encoder = self.ensure_encoder();
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("PP segment"), timestamp_writes: None });
+                    pass.set_pipeline(&pipeline);
+                    pass.set_bind_group(0, &bind, &[]);
+                    pass.dispatch_workgroups((w as u32).div_ceil(8), (band as u32).div_ceil(8), 1);
+                }
+                self.dispatched += 1;
+                self.pending_dispatches += 1;
+            }
+            self.params_pending.push(params);
+            // keep the recorded work bounded (each band's params stay alive until submitted)
+            if self.pending_dispatches >= 256 {
+                self.flush();
+            }
+            row0 += band;
+        }
+        self.pending_buffers.push(state);
+        self.pending_buffers.push(desc_buf);
+        self.images.insert(id, Resident { buffer: Some(out), host: None, w, h, color });
+        self.pinned.clear();
+        Ok(())
     }
 
     /// Whether a w x h RGBA f32 image fits one storage binding.

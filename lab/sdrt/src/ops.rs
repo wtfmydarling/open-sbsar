@@ -2143,7 +2143,11 @@ impl<'p> Runtime<'p> {
                 let ins: Vec<String> = f.ins.iter().enumerate().map(|(k, i)| format!("{k}: op {} ty {} {:?}", i.op, i.ty, &*i.ops)).collect();
                 let _ = std::fs::write(dir.join(format!("pp_{}.ins", n.index)), ins.join("\n") + "\n");
             }
-            self.gpu.as_mut().unwrap().dispatch(n.index, w, h, n.color, n.format(), &config, ids[0], ids[1], Some((&shader.text, &shader.lits)), &sources).expect("Vulkan PP dispatch failed");
+            if shader.segments.is_empty() {
+                self.gpu.as_mut().unwrap().dispatch(n.index, w, h, n.color, n.format(), &config, ids[0], ids[1], Some((&shader.text, &shader.lits)), &sources).expect("Vulkan PP dispatch failed");
+            } else {
+                self.gpu.as_mut().unwrap().dispatch_segments(n.index, w, h, n.color, n.format(), &config, &shader.segments, &shader.lits, shader.stride, &sources).expect("Vulkan PP segments dispatch failed");
+            }
             self.images[n.index] = None;
             return true;
         }

@@ -50,6 +50,12 @@ fn main() {
                 Ok(outs) => {
                     for o in outs {
                         println!("{path}\tg{g}\tr{r}\t{}\t{}x{}x{}\t{:?}\t{:016x}\t{dt:.2}", o.identifier, o.width, o.height, o.channels, o.format, fnv(&o.data));
+                        // HASH_DUMP=DIR: the output's values as raw little-endian f32 (DIR/<identifier>.f32)
+                        if let Ok(dir) = std::env::var("HASH_DUMP") {
+                            let bytes: Vec<u8> = o.as_f32().iter().flat_map(|v| v.to_le_bytes()).collect();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}.f32", o.identifier)), bytes);
+                        }
                     }
                 }
                 Err(e) => println!("{path}\tg{g}\tr{r}\trender error\t{e}"),
