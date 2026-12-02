@@ -9,9 +9,177 @@ pub struct Image {
     pub px: Vec<[f32; 4]>,
 }
 
+/// A node result whose pixels are all the same: kept as its one value instead of `w * h` copies
+/// (an 8192² uniform colour is 1 GiB as an `Image`). `expand` gives back the identical image.
+#[derive(Clone, Copy, Debug)]
+pub struct Uniform {
+    pub w: usize,
+    pub h: usize,
+    pub color: bool,
+    pub px: [f32; 4],
+}
+
+impl Uniform {
+    pub fn expand(&self) -> Image {
+        Image::new(self.w, self.h, self.color, self.px)
+    }
+    /// Same size, colour and value bits (NaN payloads and signed zeros included).
+    pub fn same(&self, o: &Uniform) -> bool {
+        (self.w, self.h, self.color) == (o.w, o.h, o.color) && self.px.map(f32::to_bits) == o.px.map(f32::to_bits)
+    }
+}
+
+/// Pixel values in a node's storage format: UNORM codes, half bits, or f32.
+#[derive(Clone, Debug)]
+pub enum PackedData {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    F16(Vec<u16>),
+    F32(Vec<f32>),
+}
+
+/// A node result in its own storage format and channel count (gray: one value per pixel instead
+/// of `(g, g, g, 1)`): up to 16 times smaller than an `Image`. Only made when every value comes
+/// back with identical bits (`pack`), so `expand` gives back the identical image.
+#[derive(Clone, Debug)]
+pub struct Packed {
+    pub w: usize,
+    pub h: usize,
+    pub color: bool,
+    pub data: PackedData,
+}
+
+/// Half bits of an f32 that a half holds exactly (others are caught by `pack`'s check).
+fn f16_bits(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32;
+    let man = b & 0x7F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        return sign | ((man | 0x80_0000) >> (14 - e)) as u16;
+    }
+    sign | ((e as u16) << 10) | (man >> 13) as u16
+}
+
+impl Packed {
+    /// `img` stored in `format` (0 UNORM8, 1 UNORM16, 2 half, 3 f32), or None when a value would
+    /// not come back with the same bits (or nothing would be saved: colour f32).
+    pub fn pack(img: &Image, format: u32) -> Option<Packed> {
+        use rayon::prelude::*;
+        if img.px.len() != img.w * img.h || (img.color && format >= 3) {
+            return None;
+        }
+        let one = 1f32.to_bits();
+        // gray images hold (g, g, g, 1)
+        if !img.color && !img.px.par_iter().all(|p| p[1].to_bits() == p[0].to_bits() && p[2].to_bits() == p[0].to_bits() && p[3].to_bits() == one) {
+            return None;
+        }
+        let data = match format {
+            0 => PackedData::U8(Self::encode(img, |v| {
+                let c = (v * 255.0).round();
+                (c >= 0.0 && c <= 255.0 && (c as u8 as f32 / 255.0).to_bits() == v.to_bits()).then_some(c as u8)
+            })?),
+            1 => PackedData::U16(Self::encode(img, |v| {
+                let c = (v * 65535.0).round();
+                (c >= 0.0 && c <= 65535.0 && (c as u16 as f32 / 65535.0).to_bits() == v.to_bits()).then_some(c as u16)
+            })?),
+            2 => PackedData::F16(Self::encode(img, |v| {
+                let h = f16_bits(v);
+                (crate::ops::f16_to_f32(h).to_bits() == v.to_bits()).then_some(h)
+            })?),
+            _ => PackedData::F32(Self::encode(img, Some)?),
+        };
+        Some(Packed { w: img.w, h: img.h, color: img.color, data })
+    }
+
+    /// Every stored value (gray: one per pixel, colour: four) through `f`; None if any is None.
+    fn encode<T: Send>(img: &Image, f: impl Fn(f32) -> Option<T> + Sync + Send) -> Option<Vec<T>> {
+        use rayon::prelude::*;
+        if img.color {
+            img.px.par_iter().map(|p| Some([f(p[0])?, f(p[1])?, f(p[2])?, f(p[3])?])).collect::<Option<Vec<[T; 4]>>>().map(Vec::into_flattened)
+        } else {
+            img.px.par_iter().map(|p| f(p[0])).collect()
+        }
+    }
+
+    pub fn expand(&self) -> Image {
+        let px = match &self.data {
+            PackedData::U8(d) => self.pixels(d, |c| c as f32 / 255.0),
+            PackedData::U16(d) => self.pixels(d, |c| c as f32 / 65535.0),
+            PackedData::F16(d) => self.pixels(d, crate::ops::f16_to_f32),
+            PackedData::F32(d) => self.pixels(d, |v| v),
+        };
+        Image { w: self.w, h: self.h, color: self.color, px }
+    }
+
+    fn pixels<T: Copy + Sync>(&self, d: &[T], f: fn(T) -> f32) -> Vec<[f32; 4]> {
+        use rayon::prelude::*;
+        if self.color {
+            d.par_chunks_exact(4).map(|c| [f(c[0]), f(c[1]), f(c[2]), f(c[3])]).collect()
+        } else {
+            d.par_iter().map(|&g| { let g = f(g); [g, g, g, 1.0] }).collect()
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        match &self.data {
+            PackedData::U8(d) => d.len(),
+            PackedData::U16(d) | PackedData::F16(d) => d.len() * 2,
+            PackedData::F32(d) => d.len() * 4,
+        }
+    }
+}
+
+/// A node result held in less memory than an `Image`: one value, or its storage format.
+#[derive(Clone, Debug)]
+pub enum Compact {
+    Uniform(Uniform),
+    Packed(Packed),
+}
+
+impl Compact {
+    pub fn expand(&self) -> Image {
+        match self {
+            Compact::Uniform(u) => u.expand(),
+            Compact::Packed(p) => p.expand(),
+        }
+    }
+    pub fn size(&self) -> (usize, usize) {
+        match self {
+            Compact::Uniform(u) => (u.w, u.h),
+            Compact::Packed(p) => (p.w, p.h),
+        }
+    }
+    pub fn bytes(&self) -> usize {
+        match self {
+            Compact::Uniform(_) => 16,
+            Compact::Packed(p) => p.bytes(),
+        }
+    }
+}
+
 impl Image {
     pub fn new(w: usize, h: usize, color: bool, fill: [f32; 4]) -> Image {
         Image { w, h, color, px: vec![fill; w * h] }
+    }
+
+    /// The image as a `Uniform` when every pixel has exactly the bits of the first one.
+    pub fn as_uniform(&self) -> Option<Uniform> {
+        let first = self.px.first()?.map(f32::to_bits);
+        if self.px.len() != self.w * self.h || !self.px.iter().all(|p| p.map(f32::to_bits) == first) {
+            return None;
+        }
+        Some(Uniform { w: self.w, h: self.h, color: self.color, px: self.px[0] })
     }
 
     pub fn gray(v: f32) -> [f32; 4] {

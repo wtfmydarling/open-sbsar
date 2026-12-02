@@ -93,7 +93,7 @@ fn sample_rotation(rot: f32, nearest_image: bool) -> (f32, f32) {
 struct QuadEnv<'a> {
     rt: &'a Runtime<'a>,
     /// The FX-Map's pattern inputs: its functions can sample them (ops 51/52).
-    inputs: &'a [Vec<Image>],
+    inputs: &'a [std::sync::Arc<Vec<Image>>],
     input_formats: &'a [u32],
     state: u32,
     number: f32,
@@ -503,7 +503,7 @@ struct Ctx<'a> {
     roi: Option<([f32; 4], [f32; 4])>,
     wrap: (bool, bool),
     /// Pattern inputs as mip chains (level 0 = the image).
-    inputs: std::sync::Arc<Vec<Vec<Image>>>,
+    inputs: std::sync::Arc<Vec<std::sync::Arc<Vec<Image>>>>,
     input_formats: Vec<u32>,
     funcs: std::cell::RefCell<FxMap<usize, std::sync::Arc<Func>>>,
     /// weight(depth) for depths 0..64
@@ -1715,14 +1715,26 @@ fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool) -> Ren
     let quantized_color = n.color && n.format() == 0 && crate::env_once!("SDRT_FX8_QUANT").as_deref() != Ok("0");
     let quantized_gray = !n.color && n.format() == 0 && crate::env_once!("SDRT_FX8_QUANT").as_deref() != Ok("0");
     if quantized_color || quantized_gray { out.quantize(0); }
-    let inputs: Vec<Vec<Image>> = n
-        .inputs
-        .iter()
-        .map(|&k| {
-            let img = rt.images[k].as_deref().cloned().unwrap_or(Image::new(1, 1, false, [0.0; 4]));
-            crate::image::mips(&img, rt.p.nodes[k].format())
-        })
-        .collect();
+    let inputs: Vec<std::sync::Arc<Vec<Image>>> = {
+        // one mip chain per distinct (image, format): inputs that are the same image (one node
+        // connected several times, or identical uniform expansions) share it
+        let mut built: Vec<(std::sync::Arc<Image>, u32, std::sync::Arc<Vec<Image>>)> = vec![];
+        n.inputs
+            .iter()
+            .map(|&k| {
+                let fmt = rt.p.nodes[k].format();
+                let Some(img) = rt.images[k].clone() else {
+                    return std::sync::Arc::new(crate::image::mips(&Image::new(1, 1, false, [0.0; 4]), fmt));
+                };
+                if let Some((_, _, chain)) = built.iter().find(|(s, f, _)| std::sync::Arc::ptr_eq(s, &img) && *f == fmt) {
+                    return chain.clone();
+                }
+                let chain = std::sync::Arc::new(crate::image::mips(&img, fmt));
+                built.push((img, fmt, chain.clone()));
+                chain
+            })
+            .collect()
+    };
     let md = max_depth(rt.p, n.data, 0, &mut vec![]);
     let rtr: &Runtime = rt;
     let input_formats = n.inputs.iter().map(|&k| rtr.p.nodes[k].format()).collect();

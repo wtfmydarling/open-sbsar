@@ -51,6 +51,16 @@ pub struct Runtime<'p> {
     /// that read a graph input use them (`set_image`); unset inputs use the XML/program default.
     pub image_inputs: HashMap<u32, (std::sync::Arc<Image>, u32)>,
     pub images: Vec<Option<std::sync::Arc<Image>>>,
+    /// Results held compactly (`images[k]` is then `None`): one value, or the node's storage
+    /// format. Expanded into `images` only while a node that reads them runs (`expand_inputs`),
+    /// and for outputs.
+    pub compact: Vec<Option<crate::image::Compact>>,
+    /// Inputs expanded from `compact` for the node being run, dropped again after it.
+    expanded: Vec<usize>,
+    /// Nodes of a GPU render that ran on the CPU, with why and how long (`note_gpu_fallback`).
+    pub gpu_fallbacks: Vec<GpuFallback>,
+    /// SDRT_GPU_STRICT=survey:N: the node being run is skipped (not computed).
+    strict_skip: bool,
     pub vp: HashMap<usize, Value>,
     /// value-processor output slots (op 6's second operand) → value
     pub vp_slots: HashMap<u16, Value>,
@@ -81,6 +91,20 @@ pub struct Runtime<'p> {
     pub fx_trace: std::sync::Mutex<Vec<usize>>,
     /// Function offsets `func` returned for the node being run (incremental rendering).
     trace: Vec<usize>,
+}
+
+/// A node of a GPU render that ran on the CPU.
+#[derive(Clone, Debug)]
+pub struct GpuFallback {
+    pub node: usize,
+    pub op: u32,
+    pub w: usize,
+    pub h: usize,
+    pub reason: String,
+    /// a rule of the GPU path (no kernel for the op, exactness), not a limit
+    pub by_design: bool,
+    /// seconds the node took on the CPU
+    pub secs: f64,
 }
 
 /// What a node read when it was last computed: the graph inputs (uids) and the value-processor
@@ -269,6 +293,26 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+thread_local! {
+    /// Why the last `try_gpu` left its node to the CPU (`note_fallback`).
+    static FALLBACK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A GPU kernel declined a node: log it (SDRT_GPU_LOG) and keep the reason for the runtime's
+/// fallback list and SDRT_GPU_STRICT.
+fn note_fallback(msg: String) {
+    if crate::envc::var("SDRT_GPU_LOG").is_ok() {
+        eprintln!("{msg}");
+    }
+    FALLBACK.with(|f| *f.borrow_mut() = Some(msg));
+}
+
+/// Fallback reasons that are rules of the GPU path rather than limits: exactness (the GPU's
+/// expf is not the CPU's) and the research switches that select CPU-only variants.
+fn fallback_by_design(why: &str) -> bool {
+    ["Gaussian requires CPU expf", "switch disabled", "experiment switch", "SDRT_"].iter().any(|r| why.contains(r))
+}
+
 impl<'p> Runtime<'p> {
     pub fn new(p: &'p Program) -> Runtime<'p> {
         Runtime {
@@ -279,6 +323,10 @@ impl<'p> Runtime<'p> {
             strings: HashMap::new(),
             image_inputs: HashMap::new(),
             images: vec![None; p.nodes.len()],
+            compact: vec![None; p.nodes.len()],
+            expanded: Vec::new(),
+            gpu_fallbacks: Vec::new(),
+            strict_skip: false,
             vp: HashMap::new(),
             vp_slots: HashMap::new(),
             vp_nodes: p.nodes.iter().filter(|n| n.op == 0x28 && n.flags >> 16 != 0).map(|n| n.index).collect(),
@@ -413,6 +461,79 @@ impl<'p> Runtime<'p> {
         if (im.w, im.h) == (w, h) { im.clone() } else { std::sync::Arc::new(im.resized_fmt(w, h, self.tex_format(i))) }
     }
 
+    /// Node k's compact result as a full image in `images`: `temporary` for the node being run
+    /// (dropped by `collapse_expanded`; identical uniforms share one expansion), else for good
+    /// (an output).
+    fn expand_compact(&mut self, k: usize, temporary: bool) {
+        use crate::image::Compact;
+        if k >= self.images.len() || self.images[k].is_some() {
+            return;
+        }
+        let Some(c) = &self.compact[k] else { return };
+        let shared = match c {
+            Compact::Uniform(u) => self
+                .expanded
+                .iter()
+                .find(|&&j| matches!(&self.compact[j], Some(Compact::Uniform(v)) if v.same(u)))
+                .and_then(|&j| self.images[j].clone()),
+            Compact::Packed(_) => None,
+        };
+        let img = shared.unwrap_or_else(|| std::sync::Arc::new(c.expand()));
+        self.images[k] = Some(img);
+        if temporary {
+            self.expanded.push(k);
+        }
+    }
+
+    fn collapse_expanded(&mut self) {
+        for k in std::mem::take(&mut self.expanded) {
+            if self.compact[k].is_some() {
+                self.images[k] = None;
+            }
+        }
+    }
+
+    /// Drop node k's result (full or compact) from host memory.
+    fn free_image(&mut self, k: usize) {
+        self.images[k] = None;
+        self.compact[k] = None;
+    }
+
+    /// After `try_gpu`: a node of a GPU render left to the CPU goes to `gpu_fallbacks`; with
+    /// SDRT_GPU_STRICT=N (pixels) one of at least N pixels whose reason is a limit rather than a
+    /// rule of the GPU path (no kernel for the op, exactness, research switches) fails the
+    /// render before its CPU work starts. Returns its index in `gpu_fallbacks`.
+    #[cfg(feature = "gpu")]
+    fn note_gpu_fallback(&mut self, node: &Node, resident: bool) -> Option<usize> {
+        if self.gpu.is_none() || resident {
+            return None;
+        }
+        let why = FALLBACK.with(|f| f.borrow_mut().take());
+        let is_vp = node.op == 0x28 && node.flags >> 16 != 0;
+        let no_kernel = matches!(node.op, 0x20 | 0x22 | 0x0A | 0x12) || is_vp;
+        let by_design = no_kernel || why.as_deref().is_some_and(fallback_by_design);
+        let (w, h) = node.size();
+        let reason = why.unwrap_or_else(|| if no_kernel { "no GPU kernel for this op".into() } else { "no reason recorded".into() });
+        if !by_design {
+            let strict = crate::envc::var("SDRT_GPU_STRICT").ok();
+            let survey = strict.as_deref().is_some_and(|v| v.starts_with("survey:"));
+            if let Some(min) = strict.as_deref().map(|v| v.trim_start_matches("survey:")).and_then(|v| v.parse::<usize>().ok()) {
+                if w * h >= min {
+                    if survey {
+                        // research: list every blocker of a file in one run; the node is not
+                        // computed (transparent black), so the render's images are meaningless
+                        eprintln!("GPU strict survey: node {} (op {:#04x}, {w}x{h}) would run on the CPU: {reason}", node.index, node.op);
+                        self.strict_skip = true;
+                    } else {
+                        panic!("GPU strict: node {} (op {:#04x}, {w}x{h}) would run on the CPU: {reason}", node.index, node.op);
+                    }
+                }
+            }
+        }
+        self.gpu_fallbacks.push(GpuFallback { node: node.index, op: node.op, w, h, reason, by_design, secs: 0.0 });
+        Some(self.gpu_fallbacks.len() - 1)
+    }
+
     /// Run every node. Images no longer needed are dropped unless `keep_all`.
     pub fn run(&mut self, keep_all: bool) {
         self.run_inner(keep_all, None)
@@ -428,6 +549,9 @@ impl<'p> Runtime<'p> {
         #[cfg(feature="gpu")]
         if let Some(gpu)=&mut self.gpu { if self.incr.is_some() { gpu.flush(); } else { gpu.reset(); } }
         let n = self.p.nodes.len();
+        // results of at least this many pixels are stored in their own format between nodes
+        // (SDRT_PACKMIN: another threshold, e.g. 1 to exercise packing on small renders)
+        let pack_min: usize = crate::envc::var("SDRT_PACKMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20);
         let outs: Vec<usize> = match targets {
             Some(t) => t.to_vec(),
             None => self.p.outputs.iter().map(|o| o.node).collect(),
@@ -484,6 +608,17 @@ impl<'p> Runtime<'p> {
         }
         let mut is_out = vec![false; n];
         for &k in &outs { if k < n { is_out[k] = true; } }
+        // the nodes that read each image (the GPU spills what is read again last)
+        #[cfg(feature="gpu")]
+        if let Some(g) = &mut self.gpu {
+            let mut uses = vec![Vec::new(); n];
+            for nd in self.p.nodes.iter().filter(|nd| needed[nd.index]) {
+                for k in node_srcs(nd) {
+                    if k < n && uses[k].last() != Some(&nd.index) { uses[k].push(nd.index); }
+                }
+            }
+            g.set_schedule(uses);
+        }
         // last consumer of each image among the nodes that run
         let mut last_use = vec![usize::MAX; n];
         for node in self.p.nodes.iter().filter(|nd| needed[nd.index]) {
@@ -508,6 +643,7 @@ impl<'p> Runtime<'p> {
                     inc.reused += 1;
                     self.sizes[i] = r.size;
                     for u in r.unsupported.clone() { self.unsupported.push((i, u)); }
+                    if is_out[i] { self.expand_compact(i, false); }
                     #[cfg(feature="gpu")]
                     if is_out[i] { self.materialize(i); }
                     continue;
@@ -517,7 +653,7 @@ impl<'p> Runtime<'p> {
                 // drop the stale result
                 inc.used -= std::mem::take(&mut inc.bytes[i]);
                 inc.cached[i] = false;
-                self.images[i] = None;
+                self.free_image(i);
                 #[cfg(feature="gpu")]
                 if let Some(g)=&mut self.gpu { g.release(i); }
                 self.trace.clear();
@@ -549,7 +685,20 @@ impl<'p> Runtime<'p> {
             }
             let t0 = std::time::Instant::now();
             #[cfg(feature="gpu")]
+            if let Some(g) = &mut self.gpu { g.at_node(i); }
+            // compact inputs as full images while this node runs (on the GPU path, those already
+            // resident there are not needed on the host; materialize expands them if they are)
+            for k in node_srcs(&node) {
+                #[cfg(feature="gpu")]
+                if self.gpu.as_ref().is_some_and(|g| g.size(k).is_some()) { continue; }
+                self.expand_compact(k, true);
+            }
+            #[cfg(feature="gpu")]
+            FALLBACK.with(|f| f.borrow_mut().take());
+            #[cfg(feature="gpu")]
             let resident=self.try_gpu(&node);
+            #[cfg(feature="gpu")]
+            let fallback_at = self.note_gpu_fallback(&node, resident);
             #[cfg(feature="gpu")]
             if self.gpu.is_some() {
                 let e=self.gpu_ops.entry(node.op).or_default();
@@ -557,18 +706,63 @@ impl<'p> Runtime<'p> {
             }
             #[cfg(not(feature="gpu"))]
             let resident=false;
+            // SDRT_PLAN=1 (research, CPU backend): a dry run that sizes every node, runs only the
+            // value processors, and logs each node's size, format and image inputs on stderr
+            let plan = crate::env_once!("SDRT_PLAN").is_ok();
+            if plan {
+                let (w, h) = node.size();
+                let srcs: Vec<String> = node_srcs(&node).iter().map(|k| k.to_string()).collect();
+                eprintln!("PLAN {} {:#04x} {} {} {} {} {} {} {}", i, node.op, w, h, node.color as u8, node.format(), is_vp(&node) as u8, is_out[i] as u8, srcs.join(","));
+            }
             if !resident {
                 #[cfg(feature="gpu")]
                 {
                     self.materialize_for_node(&node);
                 }
-                let mut img=self.exec(&node);
-                img.quantize(node.format());
-                self.images[i]=Some(std::sync::Arc::new(img));
+                // a result whose pixels are all one value is kept as that value, and a large one
+                // read later than by the next node in its storage format; both only when they
+                // expand back to identical bits (not outputs, nor in keep_all runs, whose
+                // callers read every image)
+                let (w, h) = node.size();
+                let collapsible = !keep_all && !is_out[i] && w * h > 1 && !plan;
+                if collapsible && node.op == 0x0C {
+                    // a uniform colour: the value it would fill every pixel with, stored as such
+                    let mut one = Image::new(1, 1, node.color, self.exec_uniform(&node));
+                    one.quantize(node.format());
+                    self.compact[i] = Some(crate::image::Compact::Uniform(crate::image::Uniform { w, h, color: node.color, px: one.px[0] }));
+                } else {
+                    let skip = std::mem::take(&mut self.strict_skip);
+                    let mut img = if skip {
+                        Image::new(w, h, node.color, [0.0; 4])
+                    } else if plan && !is_vp(&node) {
+                        Image::new(1, 1, node.color, [0.0; 4])
+                    } else {
+                        self.exec(&node)
+                    };
+                    img.quantize(node.format());
+                    let big = img.w * img.h > 1;
+                    let pack = collapsible && img.w * img.h >= pack_min && last_use[i] != usize::MAX && last_use[i] > i + 1;
+                    let compact = if !collapsible || !big {
+                        None
+                    } else if let Some(u) = img.as_uniform() {
+                        Some(crate::image::Compact::Uniform(u))
+                    } else if pack {
+                        crate::image::Packed::pack(&img, node.format()).map(crate::image::Compact::Packed)
+                    } else {
+                        None
+                    };
+                    match compact {
+                        Some(c) => self.compact[i] = Some(c),
+                        None => self.images[i] = Some(std::sync::Arc::new(img)),
+                    }
+                }
             }
+            self.collapse_expanded();
             #[cfg(feature="gpu")]
             if keep_all || is_out[i] { self.materialize(i); }
             let dt = t0.elapsed().as_secs_f64();
+            #[cfg(feature="gpu")]
+            if let Some(j) = fallback_at { self.gpu_fallbacks[j].secs = dt; }
             // op | color bit: the timing key keeps the colour flag, so aggregate the opcode
             // separately (SDRT_TIME prints one line per key; the opcode totals are what matter).
             *self.op_time.entry(node.op).or_default() += dt;
@@ -584,14 +778,14 @@ impl<'p> Runtime<'p> {
                 (self.sink.as_mut().unwrap())(i, self.images[i].as_ref().expect("export materialized"));
             }
             if streamed && last_use[i] == usize::MAX && !keep_all {
-                self.images[i]=None;
+                self.free_image(i);
                 #[cfg(feature="gpu")]
                 if let Some(g)=&mut self.gpu { g.release(i); }
             }
             if !keep_all {
                 for k in node.inputs.iter().copied().chain(node.params.iter().filter_map(|(_,s)|if let Slot::Input(k)=s {Some(*k)} else {None})) {
                     if k < n && last_use[k] == i && (!is_out[k] || self.sink.is_some()) && !self.incr.as_ref().is_some_and(|c| c.cached[k]) {
-                        self.images[k] = None;
+                        self.free_image(k);
                         #[cfg(feature="gpu")]
                         if let Some(g)=&mut self.gpu { g.release(k); }
                         self.mip_cache.retain(|&(id, _), _| id != k);
@@ -647,16 +841,20 @@ impl<'p> Runtime<'p> {
         slots.dedup();
         let slots: Vec<(u16, Value)> = slots.into_iter().map(|s| (s, self.vp_slot(s as usize))).collect();
         let unsupported = self.unsupported[unsupported_before..].iter().map(|(_, w)| w.clone()).collect();
-        #[cfg(feature = "gpu")]
-        let dims = self.gpu.as_ref().and_then(|g| g.size(i)).or_else(|| self.images[i].as_ref().map(|m| (m.w, m.h)));
-        #[cfg(not(feature = "gpu"))]
-        let dims = self.images[i].as_ref().map(|m| (m.w, m.h));
+        // a compact result costs its compact size
+        let held = |rt: &Self| -> Option<usize> {
+            #[cfg(feature = "gpu")]
+            if let Some((w, h)) = rt.gpu.as_ref().and_then(|g| g.size(i)) {
+                return Some(w * h * 16);
+            }
+            rt.images[i].as_ref().map(|m| m.w * m.h * 16).or_else(|| rt.compact[i].as_ref().map(|c| c.bytes()))
+        };
+        let held = held(self);
         let size = self.sizes[i];
         let inc = self.incr.as_mut().unwrap();
         inc.reads[i] = NodeReads { uids, slots, size, unsupported };
         inc.cost[i] = dt;
-        let Some((w, h)) = dims else { return };
-        let bytes = w * h * 16;
+        let Some(bytes) = held else { return };
         if bytes > inc.budget {
             return;
         }
@@ -694,7 +892,7 @@ impl<'p> Runtime<'p> {
         // last use; outputs at the end)
         for k in evict {
             if !is_out[k] && (last_use[k] < i || last_use[k] == usize::MAX) {
-                self.images[k] = None;
+                self.free_image(k);
                 #[cfg(feature = "gpu")]
                 if let Some(g) = &mut self.gpu { g.release(k); }
             }
@@ -704,11 +902,15 @@ impl<'p> Runtime<'p> {
     /// Incremental rendering, after the outputs were read: free every result that is not kept.
     pub fn incr_finish(&mut self) {
         let Some(inc) = &self.incr else { return };
-        for k in 0..self.images.len() {
-            if !inc.cached.get(k).copied().unwrap_or(false) {
-                self.images[k] = None;
+        let kept: Vec<bool> = (0..self.images.len()).map(|k| inc.cached.get(k).copied().unwrap_or(false)).collect();
+        for (k, kept) in kept.into_iter().enumerate() {
+            if !kept {
+                self.free_image(k);
                 #[cfg(feature = "gpu")]
                 if let Some(g) = &mut self.gpu { g.release(k); }
+            } else if self.compact[k].is_some() {
+                // an output expanded from its compact form: keep only the compact form
+                self.images[k] = None;
             }
         }
         #[cfg(feature = "gpu")]
@@ -736,7 +938,7 @@ impl<'p> Runtime<'p> {
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let early = |why: &str| {
             if log {
-                eprintln!("GPU transform node {}: CPU fallback ({why})", n.index);
+                note_fallback(format!("GPU transform node {}: CPU fallback ({why})", n.index));
             }
             false
         };
@@ -971,7 +1173,7 @@ impl<'p> Runtime<'p> {
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let early = |why: &str| {
             if log {
-                eprintln!("GPU warp node {}: CPU fallback ({why})", n.index);
+                note_fallback(format!("GPU warp node {}: CPU fallback ({why})", n.index));
             }
             false
         };
@@ -1035,7 +1237,7 @@ impl<'p> Runtime<'p> {
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let early = |why: &str| {
             if log {
-                eprintln!("GPU dirwarp node {}: CPU fallback ({why})", n.index);
+                note_fallback(format!("GPU dirwarp node {}: CPU fallback ({why})", n.index));
             }
             false
         };
@@ -1102,7 +1304,7 @@ impl<'p> Runtime<'p> {
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let early = |why: &str| {
             if log {
-                eprintln!("GPU distance node {}: CPU fallback ({why})", n.index);
+                note_fallback(format!("GPU distance node {}: CPU fallback ({why})", n.index));
             }
             false
         };
@@ -1212,7 +1414,7 @@ impl<'p> Runtime<'p> {
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let early = |why: &str| {
             if log {
-                eprintln!("GPU blur node {}: CPU fallback ({why})", n.index);
+                note_fallback(format!("GPU blur node {}: CPU fallback ({why})", n.index));
             }
             false
         };
@@ -1312,7 +1514,7 @@ impl<'p> Runtime<'p> {
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let early = |why: &str| {
             if log {
-                eprintln!("GPU motionblur node {}: CPU fallback ({why})", n.index);
+                note_fallback(format!("GPU motionblur node {}: CPU fallback ({why})", n.index));
             }
             false
         };
@@ -1485,7 +1687,7 @@ impl<'p> Runtime<'p> {
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let early = |why: &str| {
             if log {
-                eprintln!("GPU gradient map node {}: CPU fallback ({why})", n.index);
+                note_fallback(format!("GPU gradient map node {}: CPU fallback ({why})", n.index));
             }
             false
         };
@@ -1549,7 +1751,7 @@ impl<'p> Runtime<'p> {
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let early = |why: &str| {
             if log {
-                eprintln!("GPU hsl node {}: CPU fallback ({why})", n.index);
+                note_fallback(format!("GPU hsl node {}: CPU fallback ({why})", n.index));
             }
             false
         };
@@ -1593,7 +1795,7 @@ impl<'p> Runtime<'p> {
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let early = |why: &str| {
             if log {
-                eprintln!("GPU emboss node {}: CPU fallback ({why})", n.index);
+                note_fallback(format!("GPU emboss node {}: CPU fallback ({why})", n.index));
             }
             false
         };
@@ -1650,7 +1852,7 @@ impl<'p> Runtime<'p> {
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let early = |why: &str| {
             if log {
-                eprintln!("GPU dynamic gradient node {}: CPU fallback ({why})", n.index);
+                note_fallback(format!("GPU dynamic gradient node {}: CPU fallback ({why})", n.index));
             }
             false
         };
@@ -1708,7 +1910,7 @@ impl<'p> Runtime<'p> {
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let early = |why: &str| {
             if log {
-                eprintln!("GPU curve node {}: CPU fallback ({why})", n.index);
+                note_fallback(format!("GPU curve node {}: CPU fallback ({why})", n.index));
             }
             false
         };
@@ -1773,6 +1975,11 @@ impl<'p> Runtime<'p> {
         if k >= self.images.len() || self.images[k].is_some() {
             return;
         }
+        if self.compact[k].is_some() {
+            // kept compactly on the host: expand it for the node being run
+            self.expand_compact(k, true);
+            return;
+        }
         if let Some(g) = &mut self.gpu {
             if g.size(k).is_some() {
                 self.images[k] = Some(std::sync::Arc::new(g.download(k).expect("GPU readback failed")));
@@ -1785,7 +1992,7 @@ impl<'p> Runtime<'p> {
         use crate::gpu::{Pass, Src};
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let fallback = |why: &str| {
-            if log { eprintln!("GPU fxmap node {}: CPU fallback ({why})", n.index); }
+            if log { note_fallback(format!("GPU fxmap node {}: CPU fallback ({why})", n.index)); }
             false
         };
         let switches = ["SDRT_COVER", "SDRT_LX64", "SDRT_SNAP", "SDRT_SBSROT", "SDRT_NEARMIP",
@@ -1845,7 +2052,7 @@ impl<'p> Runtime<'p> {
             || (n.op==0x1e && crate::envc::var("SDRT_LVPCLAMP").as_deref()==Ok("0")) {
             if crate::envc::var("SDRT_GPU_LOG").is_ok() {
                 let kern = if n.op == 0x02 { "blend" } else { "levels" };
-                eprintln!("GPU {kern} node {}: CPU fallback (switch disabled)", n.index);
+                note_fallback(format!("GPU {kern} node {}: CPU fallback (switch disabled)", n.index));
             }
             return false;
         }
@@ -1858,34 +2065,29 @@ impl<'p> Runtime<'p> {
             });
             if too_big {
                 if crate::envc::var("SDRT_GPU_LOG").is_ok() {
-                    eprintln!("GPU PP node {}: CPU fallback (input exceeds one GPU storage binding)", n.index);
+                    note_fallback(format!("GPU PP node {}: CPU fallback (input exceeds one GPU storage binding)", n.index));
                 }
                 return false;
             }
-            if n.inputs.len() > 2 {
+            // more than two inputs: Gpu::dispatch packs them into one binding, or binds each
+            // separately when they do not fit one (each one fits: checked above)
+            {
                 let g = self.gpu.as_ref().unwrap();
-                let mut total = 0u64;
-                for &k in &n.inputs {
-                    if k < self.p.nodes.len() {
-                        if let Some((sw, sh)) = g.size(k).or_else(|| self.images.get(k).and_then(|i| i.as_ref()).map(|im| (im.w, im.h))) {
-                            total += (sw * sh * 16) as u64;
-                        }
-                    }
-                }
-                if total.max(16) > g.limits().max_storage_buffer_binding_size as u64 {
-                    if crate::envc::var("SDRT_GPU_LOG").is_ok() {
-                        eprintln!("GPU PP node {}: CPU fallback (packed inputs exceed GPU binding size limit)", n.index);
-                    }
+                let dims: Vec<(usize, (usize, usize))> = n.inputs.iter().filter(|&&k| k < self.p.nodes.len())
+                    .filter_map(|&k| g.size(k).or_else(|| self.images[k].as_ref().map(|im| (im.w, im.h))).map(|d| (k, d))).collect();
+                if !g.can_bind_inputs(&dims) {
+                    note_fallback(format!("GPU PP node {}: CPU fallback (inputs fit neither one binding nor the device's storage buffers)", n.index));
                     return false;
                 }
             }
             let f = self.func(n.data);
             crate::gpu_pp::NODE.with(|c| c.set(n.index));
+            crate::gpu_pp::PIXELS.with(|c| c.set(n.size().0 * n.size().1));
             let mut shader = match crate::gpu_pp::compile(&f, &|uid| self.input(uid), &|k| self.vp_slot(k), &self.node_vars) {
                 Ok(s) => s,
                 Err(reason) => {
                     if crate::envc::var("SDRT_GPU_LOG").is_ok() {
-                        eprintln!("GPU PP node {}: CPU fallback ({reason})", n.index);
+                        note_fallback(format!("GPU PP node {}: CPU fallback ({reason})", n.index));
                     }
                     return false;
                 }
@@ -1965,36 +2167,46 @@ impl<'p> Runtime<'p> {
         let (w, h) = n.size();
         let g = self.gpu.as_ref().unwrap();
         if !g.fits(w, h) {
+            note_fallback(format!("GPU {kern} node {}: CPU fallback (output exceeds one GPU storage binding)", n.index));
             return false;
         }
         let mut image_inputs=n.inputs.clone();
         if n.op==0x02 {if let Slot::Input(k)=n.param("opacity") {image_inputs.push(*k);}}
         for &k in &image_inputs {
             let size = self.gpu.as_ref().unwrap().size(k).or_else(|| self.images.get(k).and_then(|i| i.as_ref()).map(|im| (im.w, im.h)));
-            let Some((iw, ih)) = size else { return false; };
+            let Some((iw, ih)) = size else {
+                note_fallback(format!("GPU {kern} node {}: CPU fallback (input {k} not computed)", n.index));
+                return false;
+            };
             if !self.gpu.as_ref().unwrap().fits(iw, ih) {
+                note_fallback(format!("GPU {kern} node {}: CPU fallback (input exceeds one GPU storage binding)", n.index));
                 return false;
             }
             if (iw, ih) != (w, h) {
-                if !matches!(n.op, 0x02 | 0x1e) {
+                // the resize pass mirrors input_at_fmt (blend, levels) and input_at (0x06)
+                if !matches!(n.op, 0x02 | 0x1e | 0x06) {
                     if crate::envc::var("SDRT_GPU_LOG").is_ok() {
-                        eprintln!("GPU {kern} node {}: CPU fallback (input size mismatch)", n.index);
+                        note_fallback(format!("GPU {kern} node {}: CPU fallback (input size mismatch)", n.index));
                     }
                     return false;
                 }
                 const RESIZE_SWITCHES: [&str; 3] = ["SDRT_RESIZE", "SDRT_RESIZEMIP", "SDRT_BIL256"];
                 if RESIZE_SWITCHES.iter().any(|s| crate::envc::var(s).is_ok()) {
                     if crate::envc::var("SDRT_GPU_LOG").is_ok() {
-                        eprintln!("GPU {kern} node {}: CPU fallback (switch disabled)", n.index);
+                        note_fallback(format!("GPU {kern} node {}: CPU fallback (switch disabled)", n.index));
                     }
                     return false;
                 }
             }
         }
-        if image_inputs.len() > 2 {
+        // more than two inputs (a blend's mask): Gpu::dispatch packs them into one binding, or
+        // binds each separately when they do not fit one (each one fits: checked above)
+        {
             let g = self.gpu.as_ref().unwrap();
-            let total = (image_inputs.len() as u64) * (w as u64) * (h as u64) * 16;
-            if total > g.limits().max_storage_buffer_binding_size as u64 {
+            let dims: Vec<(usize, (usize, usize))> = image_inputs.iter()
+                .filter_map(|&k| g.size(k).or_else(|| self.images[k].as_ref().map(|im| (im.w, im.h))).map(|d| (k, d))).collect();
+            if !g.can_bind_inputs(&dims) {
+                note_fallback(format!("GPU {kern} node {}: CPU fallback (inputs fit neither one binding nor the device's storage buffers)", n.index));
                 return false;
             }
         }
@@ -2014,7 +2226,9 @@ impl<'p> Runtime<'p> {
             if (iw, ih) != (w, h) && !resized_inputs.contains_key(&k) {
                 let tmp_id = GPU_RESIZE_BASE + tmp_counter;
                 tmp_counter += 1;
-                let fmt = self.tex_format(k);
+                // blend and levels read inputs of another size with input_at_fmt (the source's
+                // texture format), the gray conversion and channel shuffle with input_at (f32)
+                let fmt = if n.op == 0x06 { 3 } else { self.tex_format(k) };
                 let mut rconfig = [0u32; 40];
                 rconfig[0] = 7;
                 rconfig[12..16].copy_from_slice(&[iw as u32, ih as u32, fmt, u32::from(icolor)]);
@@ -2126,6 +2340,24 @@ impl<'p> Runtime<'p> {
         true
     }
 
+    /// The uniform colour node's (op 0x0c) fill value.
+    fn uniform_color(&mut self, n: &Node, seed: u32) -> [f32; 4] {
+        let v = self.param(n, "color", seed);
+        if n.color {
+            v.map_or([0.0, 0.0, 0.0, 1.0], |v| [v[0], v[1], v[2], v[3]])
+        } else {
+            Image::gray(v.map_or(0.0, |v| v[0]))
+        }
+    }
+
+    /// `exec` of a uniform colour node without its pixels: the same steps, the fill value.
+    fn exec_uniform(&mut self, n: &Node) -> [f32; 4] {
+        let (w, h) = n.size();
+        self.cur_size = [w as f32, h as f32];
+        let seed = self.seed(n);
+        self.uniform_color(n, seed)
+    }
+
     fn exec(&mut self, n: &Node) -> Image {
         let (w, h) = n.size();
         self.cur_size = [w as f32, h as f32];
@@ -2135,12 +2367,7 @@ impl<'p> Runtime<'p> {
             0x0A => self.svg(n, seed),
             0x22 => self.text(n, seed),
             0x0C => {
-                let v = self.param(n, "color", seed);
-                let c = if n.color {
-                    v.map_or([0.0, 0.0, 0.0, 1.0], |v| [v[0], v[1], v[2], v[3]])
-                } else {
-                    Image::gray(v.map_or(0.0, |v| v[0]))
-                };
+                let c = self.uniform_color(n, seed);
                 Image::new(w, h, n.color, c)
             }
             0x02 => self.blend(n, seed),

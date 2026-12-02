@@ -33,7 +33,7 @@ debug = 1
 
 [features]
 default = ["gpu"]
-gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:ash"]
 # research probes (src/bin): not built for users
 research = ["gpu"]
 
@@ -70,6 +70,10 @@ required-features = ["gpu"]
 name = "leak_check"
 required-features = ["gpu"]
 
+[[example]]
+name = "hash_outputs"
+required-features = ["gpu"]
+
 [dependencies.wgpu]
 version = "30"
 optional = true
@@ -82,3 +86,9 @@ optional = true
 [dependencies.bytemuck]
 version = "1"
 optional = true
+
+# the Vulkan memory budget (VK_EXT_memory_budget) through wgpu-hal; the version wgpu-hal uses
+[dependencies.ash]
+version = "0.38"
+optional = true
+default-features = false

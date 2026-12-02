@@ -487,6 +487,7 @@ pub struct Instance {
     /// (renderer id, its render count after our last render): the kept results are valid
     renderer: Option<(u64, u64)>,
     images: Vec<Option<std::sync::Arc<Image>>>,
+    compact: Vec<Option<crate::image::Compact>>,
     incr: Option<crate::ops::Incr>,
     inputs: HashMap<u32, crate::vm::Value>,
     strings: HashMap<u32, String>,
@@ -502,6 +503,7 @@ impl Instance {
             graph: graph.uid,
             renderer: None,
             images: vec![],
+            compact: vec![],
             incr: None,
             inputs: HashMap::new(),
             strings: HashMap::new(),
@@ -526,6 +528,7 @@ impl Instance {
     pub fn clear(&mut self) {
         self.renderer = None;
         self.images.clear();
+        self.compact.clear();
         self.incr = None;
     }
     /// Memory for kept results, in bytes (16 per pixel). Lowering it clears the cache.
@@ -538,7 +541,7 @@ impl Instance {
 
     fn begin(&mut self, rt: &mut crate::ops::Runtime, renderer: u64, epoch: u64) {
         let n = rt.p.nodes.len();
-        let valid = self.renderer == Some((renderer, epoch)) && self.images.len() == n && self.incr.is_some();
+        let valid = self.renderer == Some((renderer, epoch)) && self.images.len() == n && self.compact.len() == n && self.incr.is_some();
         let mut incr = if valid { self.incr.take().unwrap() } else { crate::ops::Incr::default() };
         incr.budget = self.budget;
         incr.recomputed = 0;
@@ -570,8 +573,10 @@ impl Instance {
             }
             incr.changed = changed;
             rt.images = std::mem::take(&mut self.images);
+            rt.compact = std::mem::take(&mut self.compact);
         } else {
             self.images.clear();
+            self.compact.clear();
         }
         self.inputs = rt.inputs.clone();
         self.strings = rt.strings.clone();
@@ -584,6 +589,7 @@ impl Instance {
         self.stats = incr.as_ref().map_or_else(RenderStats::default, |c| RenderStats { recomputed: c.recomputed, reused: c.reused });
         if ok {
             self.images = std::mem::take(&mut rt.images);
+            self.compact = std::mem::take(&mut rt.compact);
             self.incr = incr;
             self.renderer = Some((renderer, epoch));
         } else {

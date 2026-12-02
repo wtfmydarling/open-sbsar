@@ -139,6 +139,8 @@ const TOKEN: char = '\u{1}';
 thread_local! {
     /// The graph node being compiled (research switch SDRT_GPU_PIN=N:...; set by ops.rs).
     pub static NODE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// Its pixel count (the control-flow size limit grows with it; set by ops.rs).
+    pub static PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What the control-flow form knows about a register component (or whole value) at a point of
@@ -1351,10 +1353,14 @@ pub fn compile(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Val
             // checks of components computed on some paths (sequences of whole values below
             // such checks: stripe-new-1 node 158, 3,364 instructions, 141,856 lines, 256 s in
             // the driver). Creation time grows about quadratically: 8,350 lines take 1 s.
+            // The CPU path's time grows with the pixels instead, so large nodes allow larger
+            // shaders: × √(pixels / 1024²), from 1 up to 8 (8192²: 160,000 lines, minutes of
+            // compilation against hours of interpretation)
             const FLOW_LIMIT: usize = 20_000;
-            let limit = crate::envc::var("SDRT_GPU_FLOW_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(FLOW_LIMIT);
+            let scale = (PIXELS.with(|p| p.get()) as f64 / (1u64 << 20) as f64).sqrt().clamp(1.0, 8.0);
+            let limit = crate::envc::var("SDRT_GPU_FLOW_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or((FLOW_LIMIT as f64 * scale) as usize);
             if crate::envc::var("SDRT_GPU_LOG").is_ok() {
-                eprintln!("GPU PP control flow: {flow_lines} WGSL lines");
+                eprintln!("GPU PP control flow: {flow_lines} WGSL lines (limit {limit}, {} pixels)", PIXELS.with(|p| p.get()));
             }
             if flow_lines > limit {
                 return Err(format!("PP control-flow shader too large ({flow_lines} lines)"));

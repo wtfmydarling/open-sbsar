@@ -341,6 +341,18 @@ fn report(rt: &ops::Runtime) {
         let row: Vec<String> = rt.gpu_ops.iter().map(|(op, (g, c))| format!("{op:#04x} {g}/{}", g + c)).collect();
         eprintln!("GPU coverage (op gpu/all): {}", row.join(", "));
     }
+    if !rt.gpu_fallbacks.is_empty() && std::env::var("SDRT_GPU_LOG").is_ok() {
+        // nodes of the GPU render that ran on the CPU, slowest first
+        let mut f = rt.gpu_fallbacks.clone();
+        f.sort_by(|a, b| b.secs.total_cmp(&a.secs));
+        let (limit, design): (Vec<_>, Vec<_>) = f.iter().partition(|x| !x.by_design);
+        let secs = |v: &[&ops::GpuFallback]| v.iter().map(|x| x.secs).sum::<f64>();
+        eprintln!("GPU fallbacks: {} nodes by design ({:.1} s), {} nodes by limits ({:.1} s)", design.len(), secs(&design), limit.len(), secs(&limit));
+        for x in f.iter().filter(|x| x.secs >= 0.5 || !x.by_design).take(40) {
+            let reason = x.reason.rsplit_once("CPU fallback (").map_or(x.reason.as_str(), |(_, r)| r.trim_end_matches(')'));
+            eprintln!("  CPU node {} op {:#04x} {}x{} {:.1} s {}: {}", x.node, x.op, x.w, x.h, x.secs, if x.by_design { "by design" } else { "LIMIT" }, reason);
+        }
+    }
     let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
     for (_, why) in &rt.unsupported {
         *kinds.entry(why.as_str()).or_default() += 1;
