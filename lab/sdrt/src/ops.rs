@@ -1569,7 +1569,12 @@ impl<'p> Runtime<'p> {
         } else {
             let axis_aligned = dx.abs().min(dy.abs()) < 1e-6;
             let radius = if axis_aligned { r * major } else { 0.5 + (r - 0.5) * major };
-            if !(radius.abs() <= 4096.0) {
+            // the point path (one loop over the taps, as the CPU) takes radii past the image size
+            // (gingerbread 200/271: 6400 texels on 4096, clamped edges); the cap bounds the taps a
+            // pixel sums in one dispatch (2 * 16384 + 3), the GPU also drawing the desktop
+            let point = axis_aligned || (radius.abs() <= 8.0 && box_taps(radius).len() <= 3);
+            let cap = if point { 16384.0 } else { 4096.0 };
+            if !(radius.abs() <= cap) {
                 self.node_vars = saved_vars;
                 return early("non-finite or huge radius");
             }
