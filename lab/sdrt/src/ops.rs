@@ -1997,7 +1997,7 @@ impl<'p> Runtime<'p> {
         use crate::gpu::{Pass, Src};
         let log = crate::envc::var("SDRT_GPU_LOG").is_ok();
         let fallback = |why: &str| {
-            if log { note_fallback(format!("GPU fxmap node {}: CPU fallback ({why})", n.index)); }
+            note_fallback(format!("GPU fxmap node {}: CPU fallback ({why})", n.index));
             false
         };
         let switches = ["SDRT_COVER", "SDRT_LX64", "SDRT_SNAP", "SDRT_SBSROT", "SDRT_NEARMIP",

@@ -1800,6 +1800,9 @@ fn compile_inner(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> V
         // (SDRT_PP_NOCOMPACT=1: the plain form, research); the final store is part of the body
         // the pass sees, so its operands follow any renaming
         let compact=dynamic && crate::envc::var("SDRT_PP_NOCOMPACT").is_err();
+        // the size the plain form had, which the earlier engine (no compaction) held against the
+        // limit of 20,000 lines (or SDRT_GPU_FLOW_LIMIT)
+        let plain_lines=if dynamic {decls.lines().count()+body.lines().count()} else {0};
         let (decls,body)=if compact {compact_flow(&g.decls,&format!("{body}    store(k,{color});\n"))} else {(decls,format!("{body}    store(k,{color});\n"))};
         let initial_lines=g.resolve(&initial_lines,&index);
         // (the initial variable lines depend on the seed function's variables: not counted, so
@@ -1823,6 +1826,14 @@ fn compile_inner(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> V
             if flow_lines > limit && (!compact || crate::envc::var("SDRT_PP_NOSEGMENT").is_ok()) {
                 return Err(format!("PP control-flow shader too large ({flow_lines} lines)"));
             }
+        }
+        // A shader the earlier engine left to the CPU always takes the segmented form, whatever
+        // the size of the compacted one: its products rounded like the CPU's (brick_wall (2)
+        // nodes 825/830 at 128²: 37,903 lines plain, 18,960 compacted, below the limit; as one
+        // pipeline 12 s of compilation each and fused products), segments compiled in parallel.
+        let old_limit = crate::envc::var("SDRT_GPU_FLOW_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+        if dynamic && compact && plain_lines > old_limit && crate::envc::var("SDRT_PP_NOSEGMENT").is_err() {
+            limit = limit.min(flow_lines.saturating_sub(1));
         }
         let prelude = include_str!("gpu_prelude.wgsl").split("@compute").next().unwrap();
         // PP shaders read their per-node values from words 40.. of the Config binding
