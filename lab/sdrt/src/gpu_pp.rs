@@ -1876,6 +1876,13 @@ fn compile_inner(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> V
             let target = crate::envc::var("SDRT_PP_SEGMENT_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
             let body = sink_pure(&body);
             let (parts, stride) = segment_flow(&g.decls, &initial_lines, &body, g.var_ids.len().max(1), target)?;
+            // a loop is not cut: a segment holding a large one stays far above the target and its
+            // compilation takes the driver longer than the CPU's work (stripe-new-1 node 158 at
+            // 256²: 3 segments of 41,000 lines with loops nested 21 deep, over 15 minutes)
+            let largest = parts.iter().map(|p| p.lines().count()).max().unwrap_or(0);
+            if largest > 4 * target {
+                return Err(format!("PP control-flow shader too large ({flow_lines} lines; a loop of {largest} lines cannot be segmented)"));
+            }
             let last = parts.len() - 1;
             let segments: Vec<String> = parts
                 .into_iter()
