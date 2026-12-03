@@ -307,6 +307,15 @@ fn note_fallback(msg: String) {
     FALLBACK.with(|f| *f.borrow_mut() = Some(msg));
 }
 
+/// Two variable states with the same slots and bit-identical values.
+fn same_vars(a: &[(u16, Value)], b: &[(u16, Value)]) -> bool {
+    let same = |x: &Value, y: &Value| match (x, y) {
+        (Value::F(n, p), Value::F(m, q)) => n == m && p.iter().zip(q).all(|(u, v)| u.to_bits() == v.to_bits()),
+        _ => x == y,
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0 && same(&x.1, &y.1))
+}
+
 /// Fallback reasons that are rules of the GPU path rather than limits: exactness (the GPU's
 /// expf is not the CPU's) and the research switches that select CPU-only variants.
 fn fallback_by_design(why: &str) -> bool {
@@ -2096,18 +2105,19 @@ impl<'p> Runtime<'p> {
             let mut shader = match crate::gpu_pp::compile(&f, &|uid| self.input(uid), &|k| self.vp_slot(k), &self.node_vars) {
                 Ok(s) => s,
                 Err(reason) => {
-                    if crate::envc::var("SDRT_GPU_LOG").is_ok() {
-                        note_fallback(format!("GPU PP node {}: CPU fallback ({reason})", n.index));
-                    }
+                    note_fallback(format!("GPU PP node {}: CPU fallback ({reason})", n.index));
                     return false;
                 }
             };
             let (w, h) = n.size();
             self.cur_size = [w as f32, h as f32];
+            let vars_before = self.node_vars.clone();
             let seed = self.seed(n);
             // Seed functions may update variables initialized by the size function. The
             // preflight above establishes support before seed side effects; only literals change.
-            if f.ins.iter().any(|i| i.op == 4) {
+            // Variables the seed left as they were: the same compilation (asymmetrical_parquet
+            // node 985: 25 s).
+            if f.ins.iter().any(|i| i.op == 4) && !same_vars(&vars_before, &self.node_vars) {
                 shader = crate::gpu_pp::compile(&f, &|uid| self.input(uid), &|k| self.vp_slot(k), &self.node_vars).expect("PP preflight already passed");
             }
             let mut config = [0u32; 40];
@@ -2138,6 +2148,9 @@ impl<'p> Runtime<'p> {
                 let dir = std::path::Path::new(&dir);
                 let _ = std::fs::create_dir_all(dir);
                 let _ = std::fs::write(dir.join(format!("pp_{}.wgsl", n.index)), &shader.text);
+                for (i, seg) in shader.segments.iter().enumerate() {
+                    let _ = std::fs::write(dir.join(format!("pp_{}_seg{i}.wgsl", n.index)), seg);
+                }
                 let lits: Vec<String> = shader.lits.iter().zip(&shader.moved).map(|(w, id)| format!("{w:#010x} {id}")).collect();
                 let _ = std::fs::write(dir.join(format!("pp_{}.lits", n.index)), lits.join("\n") + "\n");
                 let ins: Vec<String> = f.ins.iter().enumerate().map(|(k, i)| format!("{k}: op {} ty {} {:?}", i.op, i.ty, &*i.ops)).collect();

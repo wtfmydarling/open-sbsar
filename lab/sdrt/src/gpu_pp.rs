@@ -153,6 +153,11 @@ thread_local! {
     pub static PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The shader being generated is split into segments (`compile`).
     static SEGMENTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The slot knowledge the plain form settled on, the segmented form's start: rounding
+    /// products changes the text, not what is known of the values, so the segmented form settles
+    /// on the same knowledge (from the empty start: the same passes again, 6 s each for
+    /// asymmetrical_parquet node 985).
+    static SETTLED: std::cell::RefCell<Option<HashMap<u16, Slot>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// What the control-flow form knows about a register component (or whole value) at a point of
@@ -1663,8 +1668,17 @@ pub fn compile(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Val
     match compile_inner(f, input, vp, vars) {
         Err(e) if e == SEGMENT_AGAIN => {
             SEGMENTED.with(|s| s.set(true));
+            let start = SETTLED.with(|s| s.borrow_mut().take());
+            // research check SDRT_PP_VERIFY_SETTLED=1: the same shader from the empty start
+            let check = crate::envc::var("SDRT_PP_VERIFY_SETTLED").is_ok().then(|| compile_inner(f, input, vp, vars));
+            SETTLED.with(|s| *s.borrow_mut() = start);
             let r = compile_inner(f, input, vp, vars);
             SEGMENTED.with(|s| s.set(false));
+            if let (Some(c), Ok(a)) = (&check, &r) {
+                let b = c.as_ref().expect("PP verify: the unseeded form failed");
+                assert!(a.text == b.text && a.lits == b.lits && a.segments == b.segments && a.stride == b.stride && a.moved == b.moved, "PP verify: the settled start changed the shader (node {})", NODE.with(|n| n.get()));
+                eprintln!("PP verify: node {}: settled start gives the same shader", NODE.with(|n| n.get()));
+            }
             r
         }
         r => r,
@@ -1672,6 +1686,9 @@ pub fn compile(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Val
 }
 
 const SEGMENT_AGAIN: &str = "(generate the segmented form)";
+
+/// The pixel count from which a shader the earlier engine left to the CPU runs segmented (256²).
+const SEGMENT_MIN_PIXELS: usize = 1 << 16;
 
 fn compile_inner(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> Value, vars: &[(u16, Value)]) -> Result<Shader, String> {
     if f.ins.is_empty() || f.ins.len() > 65536 {
@@ -1690,7 +1707,8 @@ fn compile_inner(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> V
     let var_ids:HashMap<_,_>=slots.into_iter().enumerate().map(|(idx,slot)|(slot,idx)).collect();
     // Control-flow form: what the driver may know of each variable slot depends on the stores,
     // which depend on what it knows of the slots read: passes until it settles.
-    let mut slot_k: HashMap<u16, Slot> = HashMap::new();
+    let mut slot_k: HashMap<u16, Slot> = if SEGMENTED.with(|s| s.get()) { SETTLED.with(|s| s.borrow_mut().take()).unwrap_or_default() } else { HashMap::new() };
+    let mut settled = false;
     for pass in 0..32 {
         let n=f.ins.len();
         let mut g=Compiler {f,input,vp,vars:HashMap::new(),initial:initial.clone(),lits:Vec::new(),pinned:HashSet::new(),reads:HashMap::new(),memo:HashMap::new(),samples:HashMap::new(),side:f.gpu_side().to_vec(),body:String::new(),depth:0,dynamic,serial:0,var_ids:var_ids.clone(),
@@ -1748,6 +1766,7 @@ fn compile_inner(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> V
             for &slot in g.var_ids.keys() {
                 next.entry(slot).or_insert_with(||(kconst(),vec![]));
             }
+            settled = next==slot_k;
             if next!=slot_k {
                 if pass<31 {
                     slot_k=next;
@@ -1827,12 +1846,18 @@ fn compile_inner(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> V
                 return Err(format!("PP control-flow shader too large ({flow_lines} lines)"));
             }
         }
-        // A shader the earlier engine left to the CPU always takes the segmented form, whatever
-        // the size of the compacted one: its products rounded like the CPU's (brick_wall (2)
-        // nodes 825/830 at 128²: 37,903 lines plain, 18,960 compacted, below the limit; as one
-        // pipeline 12 s of compilation each and fused products), segments compiled in parallel.
+        // A shader the earlier engine left to the CPU takes the segmented form, whatever the size
+        // of the compacted one: its products rounded like the CPU's (brick_wall (2) nodes 825/830
+        // at 128²: 37,903 lines plain, 18,960 compacted, below the limit; as one pipeline 12 s of
+        // compilation each and fused products), segments compiled in parallel. Below 256² it
+        // stays on the CPU, as before: the pipelines' compilation does not shrink with the image,
+        // the CPU's work does (asymmetrical_parquet node 985 at 128²: about 30 s on the CPU, 6 s of
+        // segmented generation and 57 s of compilation on the GPU; at 256² about 120 s on the CPU).
         let old_limit = crate::envc::var("SDRT_GPU_FLOW_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
         if dynamic && compact && plain_lines > old_limit && crate::envc::var("SDRT_PP_NOSEGMENT").is_err() {
+            if PIXELS.with(|p| p.get()) < SEGMENT_MIN_PIXELS {
+                return Err(format!("PP control-flow shader too large ({plain_lines} lines; below 256² the CPU is faster than its compilation)"));
+            }
             limit = limit.min(flow_lines.saturating_sub(1));
         }
         let prelude = include_str!("gpu_prelude.wgsl").split("@compute").next().unwrap();
@@ -1842,6 +1867,9 @@ fn compile_inner(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> V
         let control=if dynamic {format!("var<private> variables:array<vec2<u32>,{}>;\n{}",g.var_ids.len().max(1),include_str!("gpu_control.wgsl"))} else {String::new()};
         if flow_lines > limit {
             if !SEGMENTED.with(|s| s.get()) {
+                if settled {
+                    SETTLED.with(|s| *s.borrow_mut() = Some(slot_k.clone()));
+                }
                 return Err(SEGMENT_AGAIN.into());
             }
             // segments: about 2,500 lines each (a few seconds of compilation, compiled in parallel)
