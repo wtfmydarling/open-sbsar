@@ -146,6 +146,8 @@ pub struct Gpu {
     cur: usize,
     /// images the dispatch being recorded reads (never spilled)
     pinned: Vec<usize>,
+    /// The current node has read its inputs on the host (`inputs_read`).
+    inputs_read: bool,
     pub spills: usize,
     pub reloads: usize,
     /// pipeline layouts of PP shaders with separately bound inputs, by input count
@@ -282,6 +284,7 @@ impl Gpu {
             uses: Vec::new(),
             cur: 0,
             pinned: Vec::new(),
+            inputs_read: false,
             spills: 0,
             reloads: 0,
             separate_layouts: HashMap::new(),
@@ -361,6 +364,15 @@ impl Gpu {
                 break;
             }
         }
+        if std::env::var_os("SDRT_GPU_LOG").is_some() && self.over_budget(size) {
+            let (usage, budget) = vulkan_memory(&self.device).unwrap_or_default();
+            let ours = self.device.generate_allocator_report().map_or(0, |r| r.total_allocated_bytes);
+            eprintln!("GPU: {} MiB requested over budget after spilling: device usage {} MiB (this process {} MiB), budget {} MiB, {} resident images", size >> 20, usage >> 20, ours >> 20, budget >> 20, self.images.len());
+            for (&id, r) in &self.images {
+                let next = self.uses.get(id).and_then(|u| u.iter().copied().find(|&u| u >= self.cur));
+                eprintln!("GPU:   image {id:#x} {}x{} on device {} pinned {} next reader {next:?} (current {})", r.w, r.h, r.buffer.is_some(), self.pinned.contains(&id), self.cur);
+            }
+        }
     }
 
     /// Whether `size` more bytes would pass the device memory budget.
@@ -380,6 +392,13 @@ impl Gpu {
     /// The node being run.
     pub fn at_node(&mut self, i: usize) {
         self.cur = i;
+        self.inputs_read = false;
+    }
+    /// The current node read its inputs from host copies and binds none of them (an FX-Map's
+    /// background and tables are built on the host): they may be spilled for its own buffers,
+    /// ranked by their next reader after it (woodfloorsubstance005 node 37: five 8192² inputs).
+    pub fn inputs_read(&mut self) {
+        self.inputs_read = true;
     }
 
     /// The resident image read again last (never one the current node or dispatch reads, nor a
@@ -390,7 +409,8 @@ impl Gpu {
             .iter()
             .filter(|(id, r)| r.buffer.is_some() && **id < self.uses.len() && !self.pinned.contains(id))
             .filter_map(|(&id, r)| {
-                let next = self.uses[id].iter().copied().find(|&u| u >= self.cur).unwrap_or(usize::MAX);
+                let from = if self.inputs_read { self.cur + 1 } else { self.cur };
+                let next = self.uses[id].iter().copied().find(|&u| u >= from).unwrap_or(usize::MAX);
                 (next != self.cur).then_some(((next, r.w * r.h), id))
             })
             .max()

@@ -2032,6 +2032,7 @@ impl<'p> Runtime<'p> {
             return fallback("FX-Map table exceeds one GPU storage binding");
         }
         let g=self.gpu.as_mut().unwrap();
+        g.inputs_read();
         // Two temporary uploads share the existing image-buffer mechanism. The background
         // retains the CPU's resize and initial quantization semantics.
         const BG:usize=usize::MAX-1;
