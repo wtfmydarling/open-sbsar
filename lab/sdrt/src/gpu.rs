@@ -226,6 +226,118 @@ pub struct Gpu {
     skip_pack: bool,
     /// SDRT_GPU_MEMLOG=1: the largest allocation seen so far (logged when it grows)
     mem_peak: Option<u64>,
+    pipeline_cache: Option<PipelineCache>,
+}
+
+/// Compiled PP pipelines on disk, one file per pipeline: the driver's compilation of a large
+/// generated shader takes seconds to minutes (dirty-leather at 256²: 250 s of 268), and the
+/// driver's own cache is bounded (NVIDIA: 1 GB, then new shaders are not kept). Directory:
+/// SDRT_PIPELINE_CACHE (`0`: off), else $XDG_CACHE_HOME or ~/.cache, `open-sbsar/pipelines/`,
+/// one subdirectory per device. A file is a Vulkan pipeline cache (wgpu `PipelineCache::get_data`)
+/// named by a hash of the shader and layout; the driver checks its own key inside, so a stale
+/// or mismatched file is only a miss. The oldest files go when the directory passes 4 GiB.
+pub struct PipelineCache {
+    dir: std::path::PathBuf,
+}
+
+/// Pipelines that compile faster than this are not stored.
+const PIPELINE_CACHE_MIN_SECS: f64 = 0.2;
+const PIPELINE_CACHE_MAX_BYTES: u64 = 4 << 30;
+
+impl PipelineCache {
+    fn open(device: &wgpu::Device) -> Option<PipelineCache> {
+        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return None;
+        }
+        let base = match std::env::var_os("SDRT_PIPELINE_CACHE") {
+            Some(v) if v == "0" => return None,
+            Some(v) => std::path::PathBuf::from(v),
+            None => std::env::var_os("XDG_CACHE_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache")))?
+                .join("open-sbsar/pipelines"),
+        };
+        let dir = base.join(wgpu::util::pipeline_cache_key(&device.adapter_info())?);
+        std::fs::create_dir_all(&dir).ok()?;
+        let cache = PipelineCache { dir };
+        cache.trim();
+        Some(cache)
+    }
+
+    /// Remove the least recently used files while the directory is over its size limit.
+    fn trim(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return };
+        let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let m = e.metadata().ok()?;
+                Some((m.modified().ok()?, m.len(), e.path()))
+            })
+            .collect();
+        let mut total: u64 = files.iter().map(|f| f.1).sum();
+        if total <= PIPELINE_CACHE_MAX_BYTES {
+            return;
+        }
+        // down to three quarters, so that trimming is not needed again at once
+        files.sort();
+        for (_, len, path) in files {
+            if total <= PIPELINE_CACHE_MAX_BYTES / 4 * 3 {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total -= len;
+            }
+        }
+    }
+
+    fn path(&self, source: &str, layout: &str) -> std::path::PathBuf {
+        // two FNV-1a 64 hashes with different offsets
+        let hash = |seed: u64| {
+            let mut h = seed;
+            for b in layout.bytes().chain([0]).chain(source.bytes()) {
+                h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+            h
+        };
+        self.dir.join(format!("{:016x}{:016x}-{}.bin", hash(0xcbf29ce484222325), hash(0x84222325cbf29ce4), source.len()))
+    }
+}
+
+/// A compute pipeline of `source` (entry `main`) with `layout`, through the pipeline cache when
+/// there is one: its stored compilation is reused, a new slow one stored. `layout_key` names the
+/// layout (part of the file's key).
+fn create_cached_pipeline(device: &wgpu::Device, cache: Option<&PipelineCache>, label: &str, source: &str, layout: &wgpu::PipelineLayout, layout_key: &str) -> wgpu::ComputePipeline {
+    let path = cache.map(|c| c.path(source, layout_key));
+    let data = path.as_ref().and_then(|p| std::fs::read(p).ok());
+    if let (Some(p), Some(_)) = (&path, &data) {
+        // least recently used order for `trim`
+        let _ = std::fs::File::options().append(true).open(p).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    }
+    // SAFETY: the data was written from `PipelineCache::get_data` of this device type; wgpu checks
+    // its header and `fallback` gives an empty cache for anything it does not accept
+    let vk_cache = path.as_ref().map(|_| unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some(label), data: data.as_deref(), fallback: true }) });
+    let start = std::time::Instant::now();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: vk_cache.as_ref(),
+    });
+    // a slow compilation: no file, or one the driver did not accept (rewritten)
+    if let (Some(p), Some(c)) = (&path, &vk_cache) {
+        if start.elapsed().as_secs_f64() >= PIPELINE_CACHE_MIN_SECS {
+            if let Some(bytes) = c.get_data() {
+                let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+                if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, p).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+    pipeline
 }
 impl Gpu {
     pub fn new() -> Result<Self, String> {
@@ -257,7 +369,9 @@ impl Gpu {
                 required_limits.max_bindings_per_bind_group = ad_limits.max_bindings_per_bind_group;
                 // f64 arithmetic runs expf as the CPU does (expf.rs: Gaussian FX-Map patterns, PP exp)
                 // (SDRT_GPU_F64=0: not requested, a test switch)
-                let required_features = if std::env::var("SDRT_GPU_F64").as_deref() == Ok("0") { wgpu::Features::empty() } else { adapter.features() & wgpu::Features::SHADER_F64 };
+                let mut required_features = if std::env::var("SDRT_GPU_F64").as_deref() == Ok("0") { wgpu::Features::empty() } else { adapter.features() & wgpu::Features::SHADER_F64 };
+                // compiled PP pipelines kept on disk (`PipelineCache`)
+                required_features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
                 let dq = pollster::block_on(adapter.request_device(
                     &wgpu::DeviceDescriptor { label: Some("sdrt"), required_features, required_limits, ..Default::default() },
                 ));
@@ -333,6 +447,7 @@ impl Gpu {
             None if vulkan_memory(&device).is_some() => Budget::Vulkan,
             None => Budget::None,
         };
+        let pipeline_cache = PipelineCache::open(&device);
         let device_flag = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("packing flag"),
             contents: &[0u8; 16],
@@ -377,6 +492,7 @@ impl Gpu {
             unpacks: 0,
             skip_pack: false,
             mem_peak: std::env::var_os("SDRT_GPU_MEMLOG").map(|_| 0),
+            pipeline_cache,
         })
     }
 
@@ -771,17 +887,9 @@ impl Gpu {
                     self.separate_layouts.insert(distinct.len(), layout);
                 }
                 let layout = if separate { &self.separate_layouts[&distinct.len()] } else { &self.layout };
+                let layout_key = if separate { format!("separate {}", distinct.len()) } else { "node".into() };
                 let error_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let module =
-                    self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("PP"), source: wgpu::ShaderSource::Wgsl(source.into()) });
-                let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("PP"),
-                    layout: Some(layout),
-                    module: &module,
-                    entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-                });
+                let pipeline = create_cached_pipeline(&self.device, self.pipeline_cache.as_ref(), "PP", source, layout, &layout_key);
                 if let Some(e) = pollster::block_on(error_scope.pop()) {
                     return Err(e.to_string());
                 }
@@ -994,6 +1102,8 @@ impl Gpu {
             let start = std::time::Instant::now();
             let layout = &self.segment_layouts[&m];
             let device = &self.device;
+            let cache = self.pipeline_cache.as_ref();
+            let layout_key = format!("segment {m}");
             let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(missing.len());
             let next = std::sync::atomic::AtomicUsize::new(0);
             let built: Vec<Result<(String, wgpu::ComputePipeline), String>> = std::thread::scope(|scope| {
@@ -1005,15 +1115,7 @@ impl Gpu {
                                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 let Some(src) = missing.get(i) else { break };
                                 let scope_guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("PP segment"), source: wgpu::ShaderSource::Wgsl(src.as_str().into()) });
-                                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                                    label: Some("PP segment"),
-                                    layout: Some(layout),
-                                    module: &module,
-                                    entry_point: Some("main"),
-                                    compilation_options: Default::default(),
-                                    cache: None,
-                                });
+                                let pipeline = create_cached_pipeline(device, cache, "PP segment", src, layout, &layout_key);
                                 out.push(match pollster::block_on(scope_guard.pop()) {
                                     Some(e) => Err(e.to_string()),
                                     None => Ok(((*src).clone(), pipeline)),

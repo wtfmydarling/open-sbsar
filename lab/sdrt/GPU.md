@@ -82,6 +82,10 @@ Device memory:
 - Budget: the Vulkan memory budget (VK_EXT_memory_budget, queried live) less 768 MiB, or
   `SDRT_GPU_BUDGET=MiB`. Over budget, the resident image read again last is copied to host
   memory (spill) and uploaded unchanged when read.
+- Pipeline cache: compiled PP pipelines that took 0.2 s or more are kept on disk, one file each
+  (`$XDG_CACHE_HOME` or `~/.cache`, `open-sbsar/pipelines/<device>/`; `SDRT_PIPELINE_CACHE=DIR`,
+  `0` off; the least recently used go past 4 GiB). The driver's own cache is bounded (NVIDIA
+  1 GB, then new shaders are not kept): dirty-leather at 256² 272 s cold, 22 s with the cache.
 - `SDRT_GPU_MEMLOG=1`: device allocation and host RSS each time they reach a new high, with what
   holds them (resident images, pool, pending buffers, uploads, kernel chains).
 
