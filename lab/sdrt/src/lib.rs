@@ -15,6 +15,8 @@ pub use wgpu;
 #[doc(hidden)]
 pub mod envc;
 #[doc(hidden)]
+pub mod expf;
+#[doc(hidden)]
 pub mod fxmap;
 #[cfg(feature = "gpu")]
 #[doc(hidden)]

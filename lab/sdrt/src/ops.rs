@@ -43,7 +43,7 @@ const GPU_CURVE: (&str, &str) = ("curve", concat!(include_str!("gpu_color_common
 pub struct Runtime<'p> {
     pub p: &'p Program,
     #[cfg(feature = "gpu")]
-    gpu: Option<crate::gpu::Gpu>,
+    pub(crate) gpu: Option<crate::gpu::Gpu>,
     pub inputs: HashMap<u32, Value>,
     /// String inputs (interface type 6) by uid: the XML default, or --set (a text node's string).
     pub strings: HashMap<u32, String>,
@@ -55,6 +55,8 @@ pub struct Runtime<'p> {
     /// format. Expanded into `images` only while a node that reads them runs (`expand_inputs`),
     /// and for outputs.
     pub compact: Vec<Option<crate::image::Compact>>,
+    /// SDRT_GPU_MEMLOG: the highest RSS logged
+    host_peak: u64,
     /// Inputs expanded from `compact` for the node being run, dropped again after it.
     expanded: Vec<usize>,
     /// Nodes of a GPU render that ran on the CPU, with why and how long (`note_gpu_fallback`).
@@ -333,6 +335,7 @@ impl<'p> Runtime<'p> {
             image_inputs: HashMap::new(),
             images: vec![None; p.nodes.len()],
             compact: vec![None; p.nodes.len()],
+            host_peak: 0,
             expanded: Vec::new(),
             gpu_fallbacks: Vec::new(),
             strict_skip: false,
@@ -695,6 +698,18 @@ impl<'p> Runtime<'p> {
             let t0 = std::time::Instant::now();
             #[cfg(feature="gpu")]
             if let Some(g) = &mut self.gpu { g.at_node(i); }
+            if crate::env_once!("SDRT_GPU_MEMLOG").is_ok() {
+                // research aid: host memory when it reaches a new high, and what images hold of it
+                let rss = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok()).unwrap_or(0) * 4096;
+                if rss > self.host_peak + (256 << 20) {
+                    self.host_peak = rss;
+                    let full: Vec<usize> = (0..self.images.len()).filter(|&k| self.images[k].as_ref().is_some_and(|im| im.w * im.h > 1)).collect();
+                    let full_bytes: usize = full.iter().map(|&k| self.images[k].as_ref().unwrap().px.len() * 16).sum();
+                    let compact = self.compact.iter().flatten().count();
+                    eprintln!("host mem before node {i}: RSS {} MiB; {} full images {} MiB (largest: {:?}); {compact} compact", rss >> 20, full.len(), full_bytes >> 20,
+                        { let mut v: Vec<(usize, usize)> = full.iter().map(|&k| (self.images[k].as_ref().unwrap().px.len() >> 20, k)).collect(); v.sort_unstable_by(|a, b| b.cmp(a)); v.truncate(6); v });
+                }
+            }
             // compact inputs as full images while this node runs (on the GPU path, those already
             // resident there are not needed on the host; materialize expands them if they are)
             for k in node_srcs(&node) {
@@ -2037,18 +2052,28 @@ impl<'p> Runtime<'p> {
         // retains the CPU's resize and initial quantization semantics.
         const BG:usize=usize::MAX-1;
         g.release(BG); g.release(GPU_TABLE);
-        g.upload(BG,&plan.background).expect("FX-Map background upload failed");
+        // a uniform background (a fill colour) is one pixel the kernel reads for every pixel
+        let bg=&plan.background;
+        let uniform=bg.px.iter().all(|p| p.map(f32::to_bits)==bg.px[0].map(f32::to_bits));
+        if uniform {
+            g.upload(BG,&Image{w:1,h:1,color:bg.color,px:vec![bg.px[0]]}).expect("FX-Map background upload failed");
+        } else {
+            g.upload(BG,bg).expect("FX-Map background upload failed");
+        }
         let chunks=plan.tables.len();
         for (i,table) in plan.tables.iter().enumerate() {
             g.release(GPU_TABLE);
             g.upload(GPU_TABLE,table).expect("FX-Map table upload failed");
-            let mut config=[0u32;40]; config[12]=plan.tiles_x; config[13]=n.format();
+            let mut config=[0u32;40]; config[12]=plan.tiles_x; config[13]=n.format(); config[14]=u32::from(i==0 && uniform);
             if let Some(roi)=plan.roi {config[0]=1;for (j,v) in roi.iter().enumerate() {config[20+j]=v.to_bits();}}
             // Per-layer UNORM8 still uses the original format. Every intermediate
             // result is stored as f32; half truncation/final quantization run once.
             let pass=Pass {config,w,h,color:n.color,format:if i+1==chunks {n.format()} else {3},
                 a:Src::Node(if i==0 {BG} else {n.index}),b:Src::Node(GPU_TABLE)};
-            g.dispatch_passes(n.index,("fxmap",concat!(include_str!("gpu_color_common.wgsl"),include_str!("gpu_fxmap.wgsl"))),&[pass]).expect("Vulkan FX-Map dispatch failed");
+            let kernel=if plan.gaussian {("fxmap gaussian",crate::fxmap::gaussian_source())}
+                else {("fxmap",concat!(include_str!("gpu_color_common.wgsl"),include_str!("gpu_fxmap.wgsl")))};
+            if i+1<chunks {g.keep_unpacked();}
+            g.dispatch_passes(n.index,kernel,&[pass]).expect("Vulkan FX-Map dispatch failed");
         }
         g.release(BG); g.release(GPU_TABLE);
         self.images[n.index]=None;
@@ -2103,6 +2128,7 @@ impl<'p> Runtime<'p> {
             let f = self.func(n.data);
             crate::gpu_pp::NODE.with(|c| c.set(n.index));
             crate::gpu_pp::PIXELS.with(|c| c.set(n.size().0 * n.size().1));
+            crate::gpu_pp::F64.with(|c| c.set(self.gpu.as_ref().is_some_and(|g| g.has_f64())));
             let mut shader = match crate::gpu_pp::compile(&f, &|uid| self.input(uid), &|k| self.vp_slot(k), &self.node_vars) {
                 Ok(s) => s,
                 Err(reason) => {

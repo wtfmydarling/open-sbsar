@@ -1192,7 +1192,7 @@ impl<'a, E: Env> Eval<'a, E> {
                     40 => |x| if x <= 0.0 { 0.0 } else { x.sqrt() },
                     41 if cpu => |x| if x <= 0.0 { 0.0 } else { x.ln() },
                     41 => f32::ln,
-                    42 => f32::exp,
+                    42 => crate::expf::expf,
                     43 if crate::env_once!("SDRT_OP43").as_deref() == Ok("sq") => |x: f32| x * x,
                     43 => f32::exp2,
                     44 => f32::tan,

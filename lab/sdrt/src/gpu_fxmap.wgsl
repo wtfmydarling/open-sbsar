@@ -43,6 +43,7 @@ fn fx_pattern(kind: u32, u: f32, v: f32, suppl: f32) -> f32 {
         }
         case 2u: { return base; }
         case 3u: { return bell; }
+        // GAUSSIAN: case 4u in the f64 variant (fxmap.rs gaussian_source)
         case 6u: { return 1.0-max(abs(u),abs(v)); }
         case 8u: { return ((u+1.0)*0.5)*(1.0-max(suppl,0.0)); }
         case 9u: {
@@ -136,7 +137,8 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
     let k=id.y*w+id.x;
     let tile=(id.y/16u)*config.selectors.x+id.x/16u;
     let list=bitcast<vec4<u32>>(input_b[tile]);
-    var dst=input_a[k];
+    // selectors.z: a uniform background, one pixel
+    var dst=input_a[select(k,0u,config.selectors.z!=0u)];
     for(var i=0u; i<list.y; i+=1u) {
         let r=bitcast<vec4<u32>>(input_b[list.x+i]).x;
         let bounds=bitcast<vec4<u32>>(input_b[r]);

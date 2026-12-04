@@ -151,6 +151,8 @@ thread_local! {
     pub static NODE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     /// Its pixel count (the control-flow size limit grows with it; set by ops.rs).
     pub static PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The device has f64 arithmetic: exp is the CPU's expf (expf.rs), else the GPU's own.
+    pub static F64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The shader being generated is split into segments (`compile`).
     static SEGMENTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The slot knowledge the plain form settled on, the segmented form's start: rounding
@@ -1038,6 +1040,7 @@ impl Compiler<'_> {
                         39 => "sin",
                         40 => "pp_sqrt",
                         41 => "log",
+                        42 if F64.with(|c| c.get()) => "expf_rn",
                         42 => "exp",
                         43 => "exp2",
                         44 => "tan",
@@ -1863,7 +1866,10 @@ fn compile_inner(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> V
         let prelude = include_str!("gpu_prelude.wgsl").split("@compute").next().unwrap();
         // PP shaders read their per-node values from words 40.. of the Config binding
         let at = prelude.find("struct Config {").and_then(|s| prelude[s..].find("\n}").map(|e| s + e)).ok_or("prelude without Config")?;
-        let base = format!("{}\n    lits: array<u32>, // PP per-node values (gpu_pp.rs Shader::lits){}", &prelude[..at], &prelude[at..]);
+        let mut base = format!("{}\n    lits: array<u32>, // PP per-node values (gpu_pp.rs Shader::lits){}", &prelude[..at], &prelude[at..]);
+        if [&decls, &initial_lines, &body].iter().any(|t| t.contains("expf_rn(")) {
+            base += &crate::expf::wgsl();
+        }
         let control=if dynamic {format!("var<private> variables:array<vec2<u32>,{}>;\n{}",g.var_ids.len().max(1),include_str!("gpu_control.wgsl"))} else {String::new()};
         if flow_lines > limit {
             if !SEGMENTED.with(|s| s.get()) {

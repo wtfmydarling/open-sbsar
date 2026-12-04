@@ -93,7 +93,7 @@ fn sample_rotation(rot: f32, nearest_image: bool) -> (f32, f32) {
 struct QuadEnv<'a> {
     rt: &'a Runtime<'a>,
     /// The FX-Map's pattern inputs: its functions can sample them (ops 51/52).
-    inputs: &'a [std::sync::Arc<Vec<Image>>],
+    inputs: &'a [std::sync::Arc<Vec<std::sync::Arc<Image>>>],
     input_formats: &'a [u32],
     state: u32,
     number: f32,
@@ -364,7 +364,7 @@ fn pattern(kind: u32, u: f32, v: f32, suppl: f32) -> f32 {
         2 => (1.0 - r2).max(0.0),                    // paraboloid
         3 => (1.0 - r2).max(0.0).powi(4),            // bell
         // gaussian: e^(−11.1 r²) shifted to reach 0 at r = 1 (cx/patterns/out/fresh base32, max 3.4e-7)
-        4 => ((-11.1 * r2).exp() - (-11.1f32).exp()).max(0.0),
+        4 => (crate::expf::expf(-11.1 * r2) - crate::expf::expf(-11.1)).max(0.0),
         5 => (1.0 - r).max(0.0).powi(4),             // thorn
         6 => 1.0 - u.abs().max(v.abs()),             // pyramid
         7 => {
@@ -503,7 +503,7 @@ struct Ctx<'a> {
     roi: Option<([f32; 4], [f32; 4])>,
     wrap: (bool, bool),
     /// Pattern inputs as mip chains (level 0 = the image).
-    inputs: std::sync::Arc<Vec<std::sync::Arc<Vec<Image>>>>,
+    inputs: std::sync::Arc<Vec<std::sync::Arc<Vec<std::sync::Arc<Image>>>>>,
     input_formats: Vec<u32>,
     funcs: std::cell::RefCell<FxMap<usize, std::sync::Arc<Func>>>,
     /// weight(depth) for depths 0..64
@@ -1397,6 +1397,14 @@ fn max_depth(p: &Program, off: usize, d: u32, seen: &mut Vec<usize>) -> u32 {
 
 /// What the tree can draw: generated pattern kinds, whether it draws images, whether any image
 /// quadrant takes its index from a function (anywhere, taken branch or not).
+/// The generated pattern kinds an FX-Map's tree can draw (research scans).
+#[doc(hidden)]
+pub fn pattern_kinds(p: &Program, data: usize) -> std::collections::BTreeSet<u32> {
+    let mut acc = (std::collections::BTreeSet::new(), false, false);
+    scan_groups(p, data, &mut std::collections::HashSet::new(), &mut acc);
+    acc.0
+}
+
 fn scan_groups(p: &Program, off: usize, seen: &mut std::collections::HashSet<usize>, acc: &mut (std::collections::BTreeSet<u32>, bool, bool)) {
     if off == 0 || !seen.insert(off) || seen.len() > 100_000 {
         return;
@@ -1668,6 +1676,8 @@ pub fn render(rt: &mut Runtime, n: &Node, seed: u32) -> Image {
 }
 
 pub struct GpuPlan {
+    /// draws Gaussian patterns (the kernel's f64 variant, `gaussian_source`)
+    pub gaussian: bool,
     pub background: Image,
     pub tables: Vec<Image>,
     pub tiles_x: u32,
@@ -1677,6 +1687,30 @@ pub struct GpuPlan {
 enum Rendered {
     Cpu(Image),
     Gpu(Result<GpuPlan, String>),
+}
+
+/// The GPU runs f64 arithmetic: Gaussian patterns use the CPU's expf there (expf.rs).
+fn gpu_f64(rt: &Runtime) -> bool {
+    #[cfg(feature = "gpu")]
+    return rt.gpu.as_ref().is_some_and(|g| g.has_f64());
+    #[cfg(not(feature = "gpu"))]
+    return { let _ = rt; false };
+}
+
+/// The FX-Map kernel with Gaussian patterns: e^(−11.1 r²) − e^(−11.1) with expf.rs's expf
+/// (f64 arithmetic, bit for bit the CPU's `pattern`).
+#[cfg(feature = "gpu")]
+pub fn gaussian_source() -> &'static str {
+    static SOURCE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    SOURCE.get_or_init(|| {
+        let base = concat!(include_str!("gpu_color_common.wgsl"), include_str!("gpu_fxmap.wgsl"));
+        let case = format!(
+            "        case 4u: {{ return max(expf_rn(-11.1*r2)-bitcast<f32>({:#010x}u),0.0); }}",
+            crate::expf::expf(-11.1).to_bits()
+        );
+        let marker = base.lines().find(|l| l.contains("// GAUSSIAN")).expect("gpu_fxmap.wgsl Gaussian marker");
+        Box::leak(format!("{}\n{}", crate::expf::wgsl(), base.replacen(marker, &case, 1)).into_boxed_str())
+    })
 }
 
 #[cfg(feature = "gpu")]
@@ -1715,21 +1749,22 @@ fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool) -> Ren
     let quantized_color = n.color && n.format() == 0 && crate::env_once!("SDRT_FX8_QUANT").as_deref() != Ok("0");
     let quantized_gray = !n.color && n.format() == 0 && crate::env_once!("SDRT_FX8_QUANT").as_deref() != Ok("0");
     if quantized_color || quantized_gray { out.quantize(0); }
-    let inputs: Vec<std::sync::Arc<Vec<Image>>> = {
+    let inputs: Vec<std::sync::Arc<Vec<std::sync::Arc<Image>>>> = {
         // one mip chain per distinct (image, format): inputs that are the same image (one node
-        // connected several times, or identical uniform expansions) share it
-        let mut built: Vec<(std::sync::Arc<Image>, u32, std::sync::Arc<Vec<Image>>)> = vec![];
+        // connected several times, or identical uniform expansions) share it; its level 0 is the
+        // image itself (8192² inputs: 1 GiB each not copied)
+        let mut built: Vec<(std::sync::Arc<Image>, u32, std::sync::Arc<Vec<std::sync::Arc<Image>>>)> = vec![];
         n.inputs
             .iter()
             .map(|&k| {
                 let fmt = rt.p.nodes[k].format();
                 let Some(img) = rt.images[k].clone() else {
-                    return std::sync::Arc::new(crate::image::mips(&Image::new(1, 1, false, [0.0; 4]), fmt));
+                    return std::sync::Arc::new(crate::image::mips_shared(std::sync::Arc::new(Image::new(1, 1, false, [0.0; 4])), fmt));
                 };
                 if let Some((_, _, chain)) = built.iter().find(|(s, f, _)| std::sync::Arc::ptr_eq(s, &img) && *f == fmt) {
                     return chain.clone();
                 }
-                let chain = std::sync::Arc::new(crate::image::mips(&img, fmt));
+                let chain = std::sync::Arc::new(crate::image::mips_shared(img.clone(), fmt));
                 built.push((img, fmt, chain.clone()));
                 chain
             })
@@ -1749,7 +1784,7 @@ fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool) -> Ren
     let (kinds, has_img, dyn_img) = acc;
     if gpu_collect {
         let reason = if out.color != n.color { Some("background colour differs from node") }
-            else if kinds.contains(&4) { Some("Gaussian requires CPU expf") }
+            else if kinds.contains(&4) && !gpu_f64(rt) { Some("Gaussian requires CPU expf (no GPU f64)") }
             else if out.px.iter().flatten().any(|x| !x.is_finite()) { Some("non-finite background") }
             else if let Some((r, t)) = roi {
                 // the GPU computes FX-space pixel positions with the CPU's f32 formula at any
@@ -1788,13 +1823,14 @@ fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool) -> Ren
         if gpu_collect {
             let t_plan = std::time::Instant::now();
             let plan = gpu_plan(&ctx, &d);
+            let background = std::mem::replace(&mut ctx.out, Image::new(0, 0, false, [0.0; 4]));
             if crate::env_once!("SDRT_TIME").is_ok() {
                 eprintln!("fxnode {} gpu_plan: {:.3}s, draws: {}, result: {:?}", n.index, t_plan.elapsed().as_secs_f64(), d.len(), plan.as_ref().err());
             }
             if plan.is_ok() {
                 for u in ctx.unsupported { rt.unsupported.push((n.index, u)); }
             }
-            return Rendered::Gpu(plan);
+            return Rendered::Gpu(plan.map(|p| GpuPlan { gaussian: kinds.contains(&4), background, ..p }));
         }
         for (src, index, fl, c, sz, rv, sv, op, bm, wt) in d {
             ctx.draw(src, index, fl, c, sz, rv, sv, &op, bm, wt);
@@ -1874,7 +1910,8 @@ fn gpu_plan(ctx: &Ctx, draws: &[DrawRec]) -> Result<GpuPlan, String> {
     }
     let mut tables = vec![];
     collect(ctx, draws, all_len, &mut tables, &mut 0, &mut 0)?;
-    Ok(GpuPlan {background:ctx.out.clone(),tables,tiles_x:ctx.out.w.div_ceil(16) as u32,
+    // the background is moved in by the caller (ctx.out, not copied)
+    Ok(GpuPlan {gaussian:false,background:Image::new(0,0,false,[0.0;4]),tables,tiles_x:ctx.out.w.div_ceil(16) as u32,
         roi:ctx.roi.map(|(r,_)|[r[0],r[2],r[1]-r[0],r[3]-r[2]])})
 }
 
@@ -1904,7 +1941,7 @@ fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<Image, String> {
     let mut packed=std::collections::HashMap::new();
     for &(src,kind,image_flags,c,sz,rot,suppl,op,bm,weight) in draws {
         if !c.iter().chain(sz.iter()).all(|x|x.is_finite()) || sz.contains(&0.0) || !rot.is_finite() { continue; }
-        if !matches!(src,1|2) || (src==1 && kind==4) { return Err("unsupported pattern".into()); }
+        if !matches!(src,1|2) || (src==1 && kind==4 && !gpu_f64(ctx.rt)) { return Err("unsupported pattern".into()); }
         if src==2 && ctx.inputs.is_empty() {continue;}
         if c.iter().any(|x|x.abs()>16384.0) || sz.iter().any(|x|x.abs()>64.0 || x.abs()<2.0f32.powi(-30)) {
             return Err("stamp size or centre exceeds finite geometry budget".into());

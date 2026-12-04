@@ -49,6 +49,12 @@ name = "gpu_exact_probe"
 path = "src/bin/gpu_exact_probe.rs"
 required-features = ["research"]
 
+# research probe: expf::expf against the system's expf and the GPU's expf_rn on every f32
+[[bin]]
+name = "expf_check"
+path = "src/bin/expf_check.rs"
+required-features = ["research"]
+
 # the examples use the GPU path (Renderer::new_gpu / with_device)
 [[example]]
 name = "render"

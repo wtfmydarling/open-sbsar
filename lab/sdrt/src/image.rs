@@ -522,7 +522,28 @@ pub fn unorm(v: f32, bits: u32) -> u32 {
 /// A mip chain: level 0 is the image; each next level averages 2×2 pixels of the previous one and
 /// is stored in `format` before the next is built (8-bit: 97.5% exact against sbsrender, the rest
 /// ±1/255 where both levels round exact ties).
+/// The mip chain of `img` (level 0 is a copy).
 pub fn mips(img: &Image, format: u32) -> Vec<Image> {
+    let mut v = vec![img.clone()];
+    while v.last().unwrap().w > 1 || v.last().unwrap().h > 1 {
+        let o = mip_level(v.last().unwrap(), format);
+        v.push(o);
+    }
+    v
+}
+
+/// The mip chain of `img` with level 0 the image itself (no copy of the largest level).
+pub fn mips_shared(img: std::sync::Arc<Image>, format: u32) -> Vec<std::sync::Arc<Image>> {
+    let mut v = vec![img];
+    while v.last().unwrap().w > 1 || v.last().unwrap().h > 1 {
+        let o = mip_level(v.last().unwrap(), format);
+        v.push(std::sync::Arc::new(o));
+    }
+    v
+}
+
+/// The next mip level of `s`.
+fn mip_level(s: &Image, format: u32) -> Image {
     // UNORM mip levels: the integer average of the four texels with ties up, as the GPU's mip
     // generator (quickpavement 269: a 2× minified nearest transformation was one code off; the chain
     // 271 → 274 → steep gradient maps 278/758/1245: 0.122 → exact). SDRT_MIPROUND=old: float average
@@ -531,43 +552,38 @@ pub fn mips(img: &Image, format: u32) -> Vec<Image> {
     // red_brick_v1 826, beef-jerky 1113/1119 (8-bit chains down to 1×1, 2/255 off with integer
     // averages) exact. SDRT_MIPROUND=all: integer for 8-bit too, =old: float for both
     let int_mips = match mr.as_deref() { Some("old") => false, Some("all") => true, _ => format == 1 };
-    let mut v = vec![img.clone()];
-    while v.last().unwrap().w > 1 || v.last().unwrap().h > 1 {
-        let s = v.last().unwrap();
-        let (w, h) = ((s.w / 2).max(1), (s.h / 2).max(1));
-        let (nx, ny) = (s.w / w, s.h / h);
-        let mut o = Image::new(w, h, s.color, [0.0; 4]);
-        use rayon::prelude::*;
-        o.px.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-            for (x, q) in row.iter_mut().enumerate() {
-                let mut acc = [0.0f32; 4];
+    let (w, h) = ((s.w / 2).max(1), (s.h / 2).max(1));
+    let (nx, ny) = (s.w / w, s.h / h);
+    let mut o = Image::new(w, h, s.color, [0.0; 4]);
+    use rayon::prelude::*;
+    o.px.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, q) in row.iter_mut().enumerate() {
+            let mut acc = [0.0f32; 4];
+            for dy in 0..ny {
+                for dx in 0..nx {
+                    let p = s.at(x * nx + dx, y * ny + dy);
+                    for c in 0..4 {
+                        acc[c] += p[c];
+                    }
+                }
+            }
+            *q = acc.map(|a| a / (nx * ny) as f32);
+            if format <= 1 && int_mips {
+                // UNORM levels: the texture unit's average of the integer texels, ties up
+                let (m, n) = (if format == 0 { 255.0 } else { 65535.0 }, (nx * ny) as u32);
+                let mut sum = [0u32; 4];
                 for dy in 0..ny {
                     for dx in 0..nx {
                         let p = s.at(x * nx + dx, y * ny + dy);
-                        for c in 0..4 {
-                            acc[c] += p[c];
-                        }
+                        for c in 0..4 { sum[c] += (p[c].clamp(0.0, 1.0) * m).round() as u32; }
                     }
                 }
-                *q = acc.map(|a| a / (nx * ny) as f32);
-                if format <= 1 && int_mips {
-                    // UNORM levels: the texture unit's average of the integer texels, ties up
-                    let (m, n) = (if format == 0 { 255.0 } else { 65535.0 }, (nx * ny) as u32);
-                    let mut sum = [0u32; 4];
-                    for dy in 0..ny {
-                        for dx in 0..nx {
-                            let p = s.at(x * nx + dx, y * ny + dy);
-                            for c in 0..4 { sum[c] += (p[c].clamp(0.0, 1.0) * m).round() as u32; }
-                        }
-                    }
-                    *q = sum.map(|t| ((t + n / 2) / n) as f32 / m);
-                }
+                *q = sum.map(|t| ((t + n / 2) / n) as f32 / m);
             }
-        });
-        o.quantize(format);
-        v.push(o);
-    }
-    v
+        }
+    });
+    o.quantize(format);
+    o
 }
 
 /// Transformation-specific mip generation. An 8-bit level reads UNORM texels via

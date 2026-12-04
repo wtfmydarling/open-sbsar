@@ -66,6 +66,35 @@ Diagnostics:
   `cx/gpu_ppfast/REPORT.md`), `N:all`, `N:+i,j`, `N:-i,j` for PP node N only.
   `SDRT_GPU_FLOW_LIMIT=L` overrides the control-flow size limit (20,000 WGSL lines).
 - `sdrt nodes` with `SDRT_NODES_F32=1` writes raw `n<K>.f32` (every bit) instead of 16-bit PNGs.
+- `SDRT_GPU_LOG=all`: the CPU-fallback summary lists every node, not only slow or limited ones.
+
+### Memory and exactness (2026-12)
+
+Device memory:
+- Compact storage: a node's result is packed into its own format once computed (gray 8-bit 1 byte
+  per pixel, gray 16-bit 2, gray 16f/32f 4, colour 8/16-bit 4/8; colour 16f/32f stay RGBA f32;
+  images from 256² up) and expanded to RGBA f32 only while a pass reads it (`gpu_pack.wgsl`,
+  `gpu_unpack.wgsl`). The packing kernel flags any pixel that would not expand to the same bits
+  (a warning at the end of the render). `SDRT_GPU_PACK=0` turns packing off,
+  `SDRT_GPU_PACK_CHECK=1` reads the flag after every packing and stops at the node.
+- Released buffers are submitted and freed once 256 MiB of them are pending; uploads are written
+  in 64 MiB pieces (no full-size staging copy); a uniform FX-Map background is one pixel.
+- Budget: the Vulkan memory budget (VK_EXT_memory_budget, queried live) less 768 MiB, or
+  `SDRT_GPU_BUDGET=MiB`. Over budget, the resident image read again last is copied to host
+  memory (spill) and uploaded unchanged when read.
+- `SDRT_GPU_MEMLOG=1`: device allocation and host RSS each time they reach a new high, with what
+  holds them (resident images, pool, pending buffers, uploads, kernel chains).
+
+Exactness and limits:
+- `SDRT_GPU_STRICT=N`: a node of at least N pixels that would run on the CPU because of a GPU
+  limit (not by design) fails the render (library tests).
+- expf: Gaussian FX-Map patterns and PP `exp` use `expf.rs`, glibc's `__expf_fma` bit for bit on
+  every f32 (CPU) and in f64 WGSL on devices with SHADER_F64 (`src/bin/expf_check.rs`: all 2^32
+  inputs on both). Without f64 (or `SDRT_GPU_F64=0`), Gaussian FX-Maps run on the CPU and PP
+  `exp` uses the GPU's own.
+- PP control flow: shaders the CPU used to run (over 20,000 WGSL lines, `SDRT_GPU_FLOW_LIMIT`)
+  run in segments from 256² up (`SDRT_PP_SEGMENT_LINES`, default 2,500; `SDRT_PP_NOSEGMENT`,
+  `SDRT_PP_NOCOMPACT`); a loop that leaves a segment over 4× the target stays on the CPU.
 
 ## Implemented
 
