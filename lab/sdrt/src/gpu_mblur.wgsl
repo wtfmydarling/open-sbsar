@@ -29,7 +29,7 @@ fn point_pixel(k: u32) -> vec4<f32> {
     let wrap = wrap_bits();
     var acc = s_zero4();
     for (var i = 0u; i < t.y; i++) {
-        let e = input_b[t.x + i];
+        let e = bitcast<vec4<f32>>(input_b[t.x + i]);
         let u = (x + e.x) / f32(w);
         let v = (y + e.y) / f32(h);
         acc = acc + barrier4(s_bilinear_256(0u, config.selectors, u, v, wrap) * e.z);
@@ -51,19 +51,19 @@ fn shear_pixel(k: u32) -> vec4<f32> {
     let wrap = wrap_bits();
     var acc = s_zero4();
     for (var i = 0u; i < t.y; i++) {
-        let e = input_b[t.x + i];
+        let e = bitcast<vec4<f32>>(input_b[t.x + i]);
         var u: f32;
         var v: f32;
         if y_major {
             let xx = f32(bx) - ep;
             let yy = f32(by) + e.x;
-            let sh = input_b[t.z + u32(i32(by) + i32(e.x) + i32(t.w))].x;
+            let sh = bitcast<f32>(input_b[t.z + u32(i32(by) + i32(e.x) + i32(t.w))].x);
             u = ((xx + 0.5) + sh) / w;
             v = (yy + 0.5) / h;
         } else {
             let xx = f32(bx) + e.x;
             let yy = f32(by) - ep;
-            let sh = input_b[t.z + u32(i32(bx) + i32(e.x) + i32(t.w))].x;
+            let sh = bitcast<f32>(input_b[t.z + u32(i32(bx) + i32(e.x) + i32(t.w))].x);
             u = (xx + 0.5) / w;
             v = ((yy + 0.5) + sh) / h;
         }
@@ -84,12 +84,12 @@ fn unshear_pixel(k: u32) -> vec4<f32> {
     var u: f32;
     var v: f32;
     if (config.header.w & 4u) != 0u {
-        let s = input_b[t.z + y + t.w].x;
+        let s = bitcast<f32>(input_b[t.z + y + t.w].x);
         if epi == 0u { u = ((f32(x) + 0.5) - s) / f32(w); }
         else { u = s_div(((f32(x) + ep) + 0.5) - s, f32(d.x)); }
         v = (f32(y) + 0.5) / f32(h);
     } else {
-        let s = input_b[t.z + x + t.w].x;
+        let s = bitcast<f32>(input_b[t.z + x + t.w].x);
         u = (f32(x) + 0.5) / f32(w);
         if epi == 0u { v = ((f32(y) + 0.5) - s) / f32(h); }
         else { v = s_div(((f32(y) + ep) + 0.5) - s, f32(d.y)); }
@@ -105,7 +105,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         case 1u: { store(k, shear_pixel(k)); }
         case 2u: { store(k, unshear_pixel(k)); }
         case 3u: { store(k, s_resize_pixel(k)); }
-        case 4u: { store(k, input_a[k]); }
+        case 4u: { store(k, load_a(k)); }
         default: { store(k, point_pixel(k)); }
     }
 }

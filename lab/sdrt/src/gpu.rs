@@ -6,8 +6,8 @@
 //! that reads one uploads the same bytes again (`ensure_resident`). Results do not change.
 //!
 //! Compact storage: a node's result is packed into its own format once computed (gray 8-bit one
-//! byte per pixel, gray 16-bit two, ...; gpu_pack.wgsl) and expanded to RGBA f32 only while a
-//! pass reads it (gpu_unpack.wgsl): the same bits, a fraction of the memory.
+//! byte per pixel, gray 16-bit two, ...; gpu_pack.wgsl) and decoded in place by kernels when
+//! read (gpu_prelude.wgsl `load_a` / `load_b`): the same bits, a fraction of the memory.
 use crate::image::Image;
 use std::{collections::HashMap, sync::Arc};
 use wgpu::util::DeviceExt;
@@ -40,7 +40,7 @@ fn packing(color: bool, format: u32) -> u32 {
     }
 }
 
-/// Bytes of a packed image of `count` pixels (at least one 16-byte binding).
+/// Bytes of a packed image of `count` pixels (a multiple of 16 for vec4<u32> bindings).
 fn packed_bytes(kind: u32, count: usize) -> u64 {
     let c = count as u64;
     let b = match kind {
@@ -49,10 +49,14 @@ fn packed_bytes(kind: u32, count: usize) -> u64 {
         3 | 4 => c * 4,
         _ => c * 8,
     };
-    b.max(16)
+    b.next_multiple_of(16).max(16)
 }
 
-/// A packed image's pixels on the host: the values gpu_unpack.wgsl builds (q/(2^n-1) correctly
+fn resident_bytes(im: &Resident) -> u64 {
+    if im.packed != 0 { packed_bytes(im.packed, im.w * im.h) } else { (im.w * im.h * 16) as u64 }
+}
+
+/// A packed image's pixels on the host: the values the prelude's load functions build (q/(2^n-1) correctly
 /// rounded, as the prelude's unorm_float).
 fn unpack_host(kind: u32, count: usize, raw: &[u8]) -> Vec<[f32; 4]> {
     let words = bytemuck::pod_collect_to_vec::<u8, u32>(raw);
@@ -126,25 +130,25 @@ enum Budget {
 }
 
 /// The prelude's read of a packed PP input (gpu_prelude.wgsl, image_pixel).
-const PACKED_READ: &str = "    if config.options.z!=0u {return input_a[bitcast<vec4<u32>>(input_b[slot*2u+1u]).x+k];}";
+const PACKED_READ: &str = "fn image_pixel(slot:u32,k:u32)->vec4<f32> {\n    var kind=config.kinds.x;\n    var v:vec4<u32>;\n    if config.options.z!=0u {let m=input_b[slot*2u+1u];kind=m.y;v=input_a[m.x+unpack_word_index(kind,k)];}\n    else if slot==0u {v=input_a[unpack_word_index(kind,k)];}\n    else {kind=config.kinds.y;v=input_b[unpack_word_index(kind,k)];}\n    if kind==0u {return bitcast<vec4<f32>>(v);}\n    return unpack_pixel(kind,k,v);\n}";
 
 /// A PP shader reading its `m` distinct inputs from bindings 4.. instead of one packed buffer
-/// (options.z 2; the descriptors' second word then holds the binding's index, not an offset).
+/// (options.z 2; the descriptors' second word then holds the binding's index and packing kind).
 /// Only the address of a texel changes: sampling, filtering and storage are the same code.
 fn separate_inputs_source(source: &str, m: usize) -> Result<String, String> {
     if !source.contains(PACKED_READ) {
         return Err("PP shader without the prelude's packed input read".into());
     }
-    let read = format!("    if config.options.z==2u {{return separate_pixel(bitcast<vec4<u32>>(input_b[slot*2u+1u]).x,k);}}\n{PACKED_READ}");
-    let mut s = source.replacen(PACKED_READ, &read, 1);
+    let read = "fn image_pixel(slot:u32,k:u32)->vec4<f32> {\n    let m=input_b[slot*2u+1u];\n    return separate_pixel(m.x,m.y,k);\n}";
+    let mut s = source.replacen(PACKED_READ, read, 1);
     for j in 0..m {
-        s += &format!("@group(0) @binding({}) var<storage, read> pp_image_{j}: array<vec4<f32>>;\n", 4 + j);
+        s += &format!("@group(0) @binding({}) var<storage, read> pp_image_{j}: array<vec4<u32>>;\n", 4 + j);
     }
-    s += "fn separate_pixel(j:u32,k:u32)->vec4<f32> {\n    switch j {\n";
+    s += "fn separate_pixel(j:u32,kind:u32,k:u32)->vec4<f32> {\n    let idx=unpack_word_index(kind,k);\n    var v=vec4<u32>(0u);\n    switch j {\n";
     for j in 0..m {
-        s += &format!("        case {j}u: {{return pp_image_{j}[k];}}\n");
+        s += &format!("        case {j}u: {{v=pp_image_{j}[idx];}}\n");
     }
-    s += "        default: {return vec4<f32>(0.0);}\n    }\n}\n";
+    s += "        default: {return vec4<f32>(0.0);}\n    }\n    if kind==0u {return bitcast<vec4<f32>>(v);}\n    return unpack_pixel(kind,k,v);\n}\n";
     Ok(s)
 }
 
@@ -213,9 +217,9 @@ pub struct Gpu {
     separate_layouts: HashMap<usize, wgpu::PipelineLayout>,
     /// pipeline layouts of PP segments (inputs, then the state buffer), by input count
     segment_layouts: HashMap<usize, wgpu::PipelineLayout>,
-    /// compact storage (SDRT_GPU_PACK=0: off) and its kernels
+    /// compact storage (SDRT_GPU_PACK=0: off) and its kernel
     pack_on: bool,
-    pack_pipelines: Option<(Arc<wgpu::ComputePipeline>, Arc<wgpu::ComputePipeline>)>,
+    pack_pipeline: Option<Arc<wgpu::ComputePipeline>>,
     /// set by gpu_pack.wgsl when a pixel would not expand to the same bits
     pack_flag: Arc<wgpu::Buffer>,
     /// SDRT_GPU_PACK_CHECK=1: read the flag after every packing (stops at the node)
@@ -394,12 +398,12 @@ impl Gpu {
 
     pub fn from_device(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self, String> {
         let limits = device.limits();
-        if limits.max_storage_buffer_binding_size < 160 || limits.max_buffer_size < 160
+        if limits.max_storage_buffer_binding_size < 176 || limits.max_buffer_size < 176
             || limits.max_storage_buffers_per_shader_stage < 4
             || limits.max_bind_groups < 1 || limits.max_bindings_per_bind_group < 4
             || limits.max_compute_workgroup_size_x < 8 || limits.max_compute_workgroup_size_y < 8
             || limits.max_compute_invocations_per_workgroup < 64 || limits.max_compute_workgroups_per_dimension < 1 {
-            return Err("GPU device limits are too small: need four storage buffers, 160-byte bindings and 8x8 compute workgroups".into());
+            return Err("GPU device limits are too small: need four storage buffers, 176-byte bindings and 8x8 compute workgroups".into());
         }
         let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -485,7 +489,7 @@ impl Gpu {
             separate_layouts: HashMap::new(),
             segment_layouts: HashMap::new(),
             pack_on: std::env::var("SDRT_GPU_PACK").as_deref() != Ok("0"),
-            pack_pipelines: None,
+            pack_pipeline: None,
             pack_flag: Arc::new(device_flag),
             pack_check: std::env::var("SDRT_GPU_PACK_CHECK").as_deref() == Ok("1"),
             packs: 0,
@@ -669,7 +673,7 @@ impl Gpu {
     fn spill(&mut self, id: usize) -> Result<(), String> {
         let r = self.images.get(&id).ok_or("spill: no such image")?;
         let buffer = r.buffer.clone().ok_or("spill: not on the device")?;
-        let bytes = if r.packed != 0 { packed_bytes(r.packed, r.w * r.h) } else { (r.w * r.h * 16) as u64 };
+        let bytes = resident_bytes(r);
         let host = self.read_raw(&buffer, bytes)?;
         drop(buffer);
         let r = self.images.get_mut(&id).unwrap();
@@ -848,7 +852,7 @@ impl Gpu {
             }
             d
         };
-        let packed_total: u64 = distinct.iter().map(|id| self.images.get(id).map_or(0, |im| (im.w * im.h * 16) as u64)).sum();
+        let packed_total: u64 = distinct.iter().map(|id| self.images.get(id).map_or(0, resident_bytes)).sum();
         let separate = pp_inputs.len() > 2
             && (packed_total.max(16) > limits.max_storage_buffer_binding_size as u64 || packed_total.max(16) > limits.max_buffer_size
                 || std::env::var("SDRT_PP_SEPARATE").is_ok_and(|v| v == "1"));
@@ -917,37 +921,45 @@ impl Gpu {
         config[17] = u32::from(color);
         config[18]=if separate {2} else {u32::from(pp_inputs.len()>2)};
         config[19]=pp_inputs.len() as u32;
-        // A PP shader's per-node values follow the 40 Config words (its `config.lits`): one
+        let reads: Vec<usize> = a.into_iter().chain(b).chain(pp_inputs.iter().filter_map(|&(id, _)| id)).collect();
+        self.pin(&reads)?;
+        let (kind_a, kind_b) = if separate || pp_inputs.len() > 2 {
+            (0, 0)
+        } else {
+            (
+                a.map_or(0, |id| self.images[&id].packed),
+                b.map_or(0, |id| self.images[&id].packed),
+            )
+        };
+        // A PP shader's per-node values follow the 44 Config words (its `config.lits`): one
         // word at least, padded to the struct's 16-byte alignment (the binding size the
         // shader expects).
-        let mut words = config.to_vec();
+        let mut words = Vec::with_capacity(44 + shader.map_or(0, |(_, l)| l.len() + 4));
+        words.extend_from_slice(&config);
+        words.extend_from_slice(&[kind_a, kind_b, 0, 0]);
         if let Some((_, lits)) = shader {
             words.extend_from_slice(lits);
             words.resize((words.len() + 1).next_multiple_of(4), 0);
         }
-        let reads: Vec<usize> = a.into_iter().chain(b).chain(pp_inputs.iter().filter_map(|&(id, _)| id)).collect();
-        self.pin(&reads)?;
         let (params, params_reusable) = self.get_params_buffer(&words);
-        let mut temps = Vec::new();
-        let mut ba = match a { Some(id) => self.full_buffer(id, &mut temps)?, None => self.dummy.clone() };
-        let mut bb = match b { Some(id) => self.full_buffer(id, &mut temps)?, None => self.dummy.clone() };
+        let mut ba = self.dummy.clone();
+        let mut bb = self.dummy.clone();
         let mut packed_ba: Option<Arc<wgpu::Buffer>> = None;
         let mut packed_bb: Option<Arc<wgpu::Buffer>> = None;
         let mut separate_buffers: Vec<Arc<wgpu::Buffer>> = Vec::new();
         if separate {
-            // descriptors as for packed inputs, the second word the input's binding index
+            // descriptors as for packed inputs, the second word the input's binding index and packing kind
             let mut descriptors=Vec::<[u32;4]>::new();
             for &(id,fmt) in pp_inputs {
                 if let Some(id)=id {
                     let im=&self.images[&id];
                     descriptors.push([im.w as u32,im.h as u32,fmt,u32::from(im.color)]);
-                    descriptors.push([distinct.iter().position(|&d| d == id).unwrap() as u32,0,0,0]);
+                    descriptors.push([distinct.iter().position(|&d| d == id).unwrap() as u32,im.packed,0,0]);
                 } else {descriptors.extend([[0;4];2]);}
             }
             for &id in &distinct {
-                separate_buffers.push(self.full_buffer(id, &mut temps)?);
+                separate_buffers.push(self.buffer_of(id)?);
             }
-            ba = self.dummy.clone();
             let bb_buf = Arc::new(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("PP input descriptors"),
                 contents: bytemuck::cast_slice(&descriptors),
@@ -963,33 +975,25 @@ impl Gpu {
             for &(id,fmt) in pp_inputs {
                 if let Some(id)=id {
                     let im=&self.images[&id];
+                    let im_bytes = resident_bytes(im);
                     let offset=*offsets.entry(id).or_insert_with(|| {
-                        let offset=total;total+=(im.w*im.h*16) as u64;copies.push((id,offset));offset
+                        let offset=total;total+=im_bytes;copies.push((id,offset,im_bytes));offset
                     });
                     descriptors.push([im.w as u32,im.h as u32,fmt,u32::from(im.color)]);
-                    descriptors.push([(offset/16) as u32,0,0,0]);
+                    descriptors.push([(offset/16) as u32,im.packed,0,0]);
                 } else {descriptors.extend([[0;4];2]);}
             }
             if total.max(16)>limits.max_storage_buffer_binding_size as u64 || total.max(16)>limits.max_buffer_size || (descriptors.len()*16) as u64>limits.max_storage_buffer_binding_size as u64 {
                 return Err("packed PP inputs exceed GPU binding size limit".into());
             }
             let ba_buf = self.get_buffer(total.max(16), "packed PP inputs");
-            // packed images expand straight into their place
-            let copy_specs: Vec<(Arc<wgpu::Buffer>, u64, usize, u32)> = copies
+            let copy_specs: Vec<(Arc<wgpu::Buffer>, u64, u64)> = copies
                 .into_iter()
-                .map(|(id, offset)| {
-                    let im = &self.images[&id];
-                    Ok((self.buffer_of(id)?, offset, im.w * im.h, im.packed))
-                })
+                .map(|(id, offset, im_bytes)| Ok((self.buffer_of(id)?, offset, im_bytes)))
                 .collect::<Result<_, String>>()?;
             self.input_copies += copy_specs.len();
-            for (buf, offset, count, kind) in copy_specs {
-                if kind != 0 {
-                    self.record_packing(kind, count, (offset / 16) as u32, &buf, &ba_buf, false);
-                    self.unpacks += 1;
-                } else {
-                    self.ensure_encoder().copy_buffer_to_buffer(&buf, 0, &ba_buf, offset, count as u64 * 16);
-                }
+            for (buf, offset, im_bytes) in copy_specs {
+                self.ensure_encoder().copy_buffer_to_buffer(&buf, 0, &ba_buf, offset, im_bytes);
             }
             ba = ba_buf.clone();
             packed_ba = Some(ba_buf);
@@ -1002,6 +1006,9 @@ impl Gpu {
             }));
             bb = bb_buf.clone();
             packed_bb = Some(bb_buf);
+        } else {
+            if let Some(id) = a { ba = self.buffer_of(id)?; }
+            if let Some(id) = b { bb = self.buffer_of(id)?; }
         }
         let out = self.get_buffer(bytes, "output");
         let layout = pipeline.get_bind_group_layout(0);
@@ -1023,7 +1030,6 @@ impl Gpu {
 
         self.replace_image(id, Resident { buffer: Some(out), host: None, w, h, color, packed: 0 });
         self.pinned.clear();
-        for (_, t) in temps { self.pending_buffers.push(t); }
         self.pack(id, format);
         self.dispatched += 1;
         self.pending_dispatches += 1;
@@ -1041,7 +1047,7 @@ impl Gpu {
         distinct.sort_unstable();
         distinct.dedup_by_key(|x| x.0);
         let limits = self.device.limits();
-        let total: u64 = distinct.iter().map(|(_, (w, h))| (w * h * 16) as u64).sum();
+        let total: u64 = distinct.iter().map(|&(id, (w, h))| self.images.get(&id).map_or((w * h * 16) as u64, resident_bytes)).sum();
         let packed = total.max(16) <= limits.max_storage_buffer_binding_size as u64 && total.max(16) <= limits.max_buffer_size;
         let separate = 4 + distinct.len() as u32 <= limits.max_storage_buffers_per_shader_stage.min(limits.max_bindings_per_bind_group);
         packed || separate
@@ -1142,7 +1148,7 @@ impl Gpu {
                 Some(k) => {
                     let im = &self.images[&k];
                     descriptors.push([im.w as u32, im.h as u32, fmt, u32::from(im.color)]);
-                    descriptors.push([distinct.iter().position(|&d| d == k).unwrap() as u32, 0, 0, 0]);
+                    descriptors.push([distinct.iter().position(|&d| d == k).unwrap() as u32, im.packed, 0, 0]);
                 }
                 None => descriptors.extend([[0; 4]; 2]),
             }
@@ -1153,8 +1159,7 @@ impl Gpu {
             contents: bytemuck::cast_slice(&descriptors),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         }));
-        let mut temps = Vec::new();
-        let inputs: Vec<Arc<wgpu::Buffer>> = distinct.iter().map(|&k| self.full_buffer(k, &mut temps)).collect::<Result<_, _>>()?;
+        let inputs: Vec<Arc<wgpu::Buffer>> = distinct.iter().map(|&k| self.buffer_of(k)).collect::<Result<_, _>>()?;
         let out = self.get_buffer(bytes, "output");
         let state = self.get_buffer(row_bytes * rows as u64, "PP segment state");
         let mut config = *config;
@@ -1169,7 +1174,9 @@ impl Gpu {
             let band = rows.min(h - row0);
             config[20] = row0 as u32;
             config[21] = band as u32;
-            let mut words = config.to_vec();
+            let mut words = Vec::with_capacity(44 + lits.len() + 4);
+            words.extend_from_slice(&config);
+            words.extend_from_slice(&[0, 0, 0, 0]);
             words.extend_from_slice(lits);
             words.resize((words.len() + 1).next_multiple_of(4), 0);
             let (params, _) = self.get_params_buffer(&words);
@@ -1204,7 +1211,6 @@ impl Gpu {
         self.pending_buffers.push(desc_buf);
         self.replace_image(id, Resident { buffer: Some(out), host: None, w, h, color, packed: 0 });
         self.pinned.clear();
-        for (_, t) in temps { self.pending_buffers.push(t); }
         self.pack(id, format);
         self.settle();
         Ok(())
@@ -1247,10 +1253,6 @@ impl Gpu {
         }
         let reads: Vec<usize> = passes.iter().flat_map(|p| [p.a, p.b]).filter_map(|s| if let Src::Node(k) = s { Some(k) } else { None }).collect();
         self.pin(&reads)?;
-        let mut temps = Vec::new();
-        for &k in &reads {
-            self.full_buffer(k, &mut temps)?;
-        }
         let limits = self.device.limits();
         let mut outputs: Vec<Arc<wgpu::Buffer>> = Vec::with_capacity(passes.len());
         for (i, pass) in passes.iter().enumerate() {
@@ -1268,12 +1270,14 @@ impl Gpu {
             let source = |s: Src, dummy: &Arc<wgpu::Buffer>, outputs: &[Arc<wgpu::Buffer>]| -> Result<Arc<wgpu::Buffer>, String> {
                 match s {
                     Src::None => Ok(dummy.clone()),
-                    Src::Node(k) => temps.iter().find(|t| t.0 == k).map(|t| t.1.clone())
-                        .or_else(|| self.images.get(&k).and_then(|r| r.buffer.clone()))
-                        .ok_or_else(|| format!("{} pass {i}: node {k} is not resident", kernel.0)),
+                    Src::Node(k) => self.buffer_of(k).map_err(|_| format!("{} pass {i}: node {k} is not resident", kernel.0)),
                     Src::Pass(j) if j < i => Ok(outputs[j].clone()),
                     Src::Pass(j) => Err(format!("{} pass {i} reads pass {j}", kernel.0)),
                 }
+            };
+            let kind_of = |s: Src| match s {
+                Src::Node(k) => self.images.get(&k).map_or(0, |r| r.packed),
+                _ => 0,
             };
             let a = source(pass.a, &self.dummy, &outputs)?;
             let b = source(pass.b, &self.dummy, &outputs)?;
@@ -1282,7 +1286,11 @@ impl Gpu {
             config[2] = w as u32;
             config[16] = pass.format;
             config[17] = u32::from(pass.color);
-            let (params, params_reusable) = self.get_params_buffer(&config);
+            let mut words = [0u32; 44];
+            words[..40].copy_from_slice(&config);
+            words[40] = kind_of(pass.a);
+            words[41] = kind_of(pass.b);
+            let (params, params_reusable) = self.get_params_buffer(&words);
             let out = self.get_buffer(bytes, "pass output");
             let pipeline = self.kernels[kernel.0].clone();
             let layout = pipeline.get_bind_group_layout(0);
@@ -1317,7 +1325,6 @@ impl Gpu {
         }
         self.replace_image(id, Resident { buffer: Some(last_out), host: None, w: last.w, h: last.h, color: last.color, packed: 0 });
         self.pinned.clear();
-        for (_, t) in temps { self.pending_buffers.push(t); }
         self.pack(id, last.format);
         self.settle();
         Ok(())
@@ -1336,25 +1343,6 @@ impl Gpu {
         self.skip_pack = true;
     }
 
-    /// Resident image `id` as RGBA f32 for a pass: its buffer, or a packed one's expansion into
-    /// a temporary buffer (kept in `temps`, once per image; released after the dispatch).
-    fn full_buffer(&mut self, id: usize, temps: &mut Vec<(usize, Arc<wgpu::Buffer>)>) -> Result<Arc<wgpu::Buffer>, String> {
-        if let Some((_, b)) = temps.iter().find(|t| t.0 == id) {
-            return Ok(b.clone());
-        }
-        let r = self.images.get(&id).ok_or_else(|| format!("node {id} is not resident"))?;
-        let buf = r.buffer.clone().ok_or_else(|| format!("node {id} is not resident"))?;
-        if r.packed == 0 {
-            return Ok(buf);
-        }
-        let (kind, count) = (r.packed, r.w * r.h);
-        let full = self.get_buffer(count as u64 * 16, "unpacked image");
-        self.record_packing(kind, count, 0, &buf, &full, false);
-        self.unpacks += 1;
-        temps.push((id, full.clone()));
-        Ok(full)
-    }
-
     /// Pack resident image `id`, just stored with `format` (prelude `store`), into its compact
     /// layout and free the RGBA f32 buffer.
     fn pack(&mut self, id: usize, format: u32) {
@@ -1371,7 +1359,7 @@ impl Gpu {
         self.pinned.push(id);
         let dst = self.get_buffer(packed_bytes(kind, count), "packed image");
         self.pinned.retain(|&p| p != id);
-        self.record_packing(kind, count, 0, &full, &dst, true);
+        self.record_pack(kind, count, &full, &dst);
         self.pending_buffers.push(full);
         let r = self.images.get_mut(&id).unwrap();
         r.buffer = Some(dst);
@@ -1382,44 +1370,40 @@ impl Gpu {
         }
     }
 
-    /// Record a packing (gpu_pack.wgsl, `src` RGBA f32 into `dst`) or an expansion
-    /// (gpu_unpack.wgsl, `src` packed into `dst` from pixel `offset`) of `count` pixels.
-    fn record_packing(&mut self, kind: u32, count: usize, offset: u32, src: &wgpu::Buffer, dst: &wgpu::Buffer, pack: bool) {
-        if self.pack_pipelines.is_none() {
+    /// Record a packing (gpu_pack.wgsl, `src` RGBA f32 into `dst`) of `count` pixels.
+    fn record_pack(&mut self, kind: u32, count: usize, src: &wgpu::Buffer, dst: &wgpu::Buffer) {
+        if self.pack_pipeline.is_none() {
             let prelude = include_str!("gpu_prelude.wgsl");
             let unorm = &prelude[prelude.find("fn unorm_float").unwrap()..prelude.find("fn quantize").unwrap()];
-            let make = |label: &str, src: &str| {
-                let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(format!("{unorm}\n{src}").into()) });
-                Arc::new(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(label),
-                    layout: None,
-                    module: &module,
-                    entry_point: Some("main"),
-                    compilation_options: Default::default(),
-                    cache: None,
-                }))
-            };
-            self.pack_pipelines = Some((make("pack", include_str!("gpu_pack.wgsl")), make("unpack", include_str!("gpu_unpack.wgsl"))));
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("pack"),
+                source: wgpu::ShaderSource::Wgsl(format!("{unorm}\n{}", include_str!("gpu_pack.wgsl")).into()),
+            });
+            self.pack_pipeline = Some(Arc::new(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("pack"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })));
         }
-        let (pack_p, unpack_p) = self.pack_pipelines.clone().unwrap();
-        let pipeline = if pack { pack_p } else { unpack_p };
+        let pipeline = self.pack_pipeline.clone().unwrap();
         let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("packing params"),
-            contents: bytemuck::cast_slice(&[kind, count as u32, offset, 0]),
+            contents: bytemuck::cast_slice(&[kind, count as u32, 0, 0]),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let mut entries = vec![
+        let flag = self.pack_flag.clone();
+        let entries = [
             wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: src.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: dst.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: flag.as_entire_binding() },
         ];
-        let flag = self.pack_flag.clone();
-        if pack {
-            entries.push(wgpu::BindGroupEntry { binding: 3, resource: flag.as_entire_binding() });
-        }
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("packing"), layout: &pipeline.get_bind_group_layout(0), entries: &entries });
-        // one thread per packed word, or per pixel when expanding
-        let threads = if pack { match kind { 1 => count.div_ceil(4), 2 => count.div_ceil(2), _ => count } } else { count } as u32;
+        // one thread per packed word
+        let threads = match kind { 1 => count.div_ceil(4), 2 => count.div_ceil(2), _ => count } as u32;
         let groups = threads.div_ceil(256).max(1);
         let gx = groups.min(32768);
         {

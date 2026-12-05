@@ -82,5 +82,5 @@ fn hsl_pixel(c: vec4<f32>) -> vec4<f32> {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let k = id.y * config.header.z + id.x;
     if id.x >= config.header.z || k >= config.header.y { return; }
-    store(k, hsl_pixel(input_a[k]));
+    store(k, hsl_pixel(load_a(k)));
 }

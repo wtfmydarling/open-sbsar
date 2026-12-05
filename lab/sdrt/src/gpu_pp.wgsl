@@ -81,7 +81,7 @@ fn nearest_coord(u:f32,n:u32)->f32 {
 fn sample_image(slot:u32,uv:vec2<f32>,sample_mode:u32,color:bool)->vec4<f32> {
     if slot>=config.options.w {return vec4<f32>(0.0);}
     var desc:vec4<u32>;
-    if config.options.z!=0u {desc=bitcast<vec4<u32>>(input_b[slot*2u]);}
+    if config.options.z!=0u {desc=input_b[slot*2u];}
     else {desc=select(bitcast<vec4<u32>>(config.values),bitcast<vec4<u32>>(config.extra),slot==1u);}
     if desc.x==0u || desc.y==0u {return vec4<f32>(0.0);}
     let clamp_edges=(sample_mode&2u)!=0u;

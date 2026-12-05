@@ -40,8 +40,8 @@ fn gm_f32(x: f32, repeat: bool) -> vec4<f32> {
         i0 = ((i % 1024) + 1024) % 1024;
         i1 = ((i + 1) % 1024 + 1024) % 1024;
     }
-    let p0 = input_b[u32(i0)];
-    let p1 = input_b[u32(i1)];
+    let p0 = bitcast<vec4<f32>>(input_b[u32(i0)]);
+    let p1 = bitcast<vec4<f32>>(input_b[u32(i1)]);
     if k == 0u { return p0; }
     if k >= 256u { return p1; }
     return vec4<f32>(mix_f64(p0.x, p1.x, k), mix_f64(p0.y, p1.y, k), mix_f64(p0.z, p1.z, k), mix_f64(p0.w, p1.w, k));
@@ -69,8 +69,8 @@ fn gm_unorm16(x: f32, repeat: bool) -> vec4<f32> {
         i0 = min(u32(fi), 254u); i1 = i0 + 1u; f = u - f32(i0);
     }
     let wt = u32(clamp(floor_half_up(barrier(f) * 256.0), 0.0, 256.0));
-    let t0 = vec4<u32>(input_b[i0]);
-    let t1 = vec4<u32>(input_b[i1]);
+    let t0 = vec4<u32>(bitcast<vec4<f32>>(input_b[i0]));
+    let t1 = vec4<u32>(bitcast<vec4<f32>>(input_b[i1]));
     let code = (t0 * (256u - wt) + t1 * wt + vec4<u32>(128u)) >> vec4<u32>(8u);
     return vec4<f32>(unorm_float(code.x, 16u), unorm_float(code.y, 16u), unorm_float(code.z, 16u), unorm_float(code.w, 16u));
 }
@@ -79,7 +79,7 @@ fn gm_unorm16(x: f32, repeat: bool) -> vec4<f32> {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let k = id.y * config.header.z + id.x;
     if id.x >= config.header.z || k >= config.header.y { return; }
-    let s = input_a[k];
+    let s = load_a(k);
     var x = s.x;
     if (config.header.w & 4u) != 0u { x = s.w; }
     if !finite_bits(x) { x = 0.0; }

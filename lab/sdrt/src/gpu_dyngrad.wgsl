@@ -12,7 +12,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let k = id.y * config.header.z + id.x;
     if id.x >= config.header.z || k >= config.header.y { return; }
     let repeat = (config.header.w & 1u) != 0u;
-    let p = input_a[k];
+    let p = load_a(k);
     var t = p.x;
     if (config.header.w & 4u) != 0u { t = p.w; }
     if repeat { t = rs_rem1(t); } else { t = rs_clamp(t, 0.0, 1.0); }

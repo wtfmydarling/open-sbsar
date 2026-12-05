@@ -106,7 +106,7 @@ fn fx_half_sample(v:f32)->f32 {
 }
 fn fx_fetch(d:vec4<u32>,x:i32,y:i32)->vec4<f32> {
     if x<0 || y<0 || x>=i32(d.y) || y>=i32(d.z) {return vec4<f32>(0.0);}
-    return input_b[d.x+u32(y)*d.y+u32(x)];
+    return bitcast<vec4<f32>>(input_b[d.x+u32(y)*d.y+u32(x)]);
 }
 fn fx_sample(d:vec4<u32>,lx:f32,ly:f32)->vec4<f32> {
     let u=(lx+1.0)*0.5; let v=(ly+1.0)*0.5;
@@ -136,22 +136,22 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
     if id.x>=w || id.y>=h { return; }
     let k=id.y*w+id.x;
     let tile=(id.y/16u)*config.selectors.x+id.x/16u;
-    let list=bitcast<vec4<u32>>(input_b[tile]);
+    let list=input_b[tile];
     // selectors.z: a uniform background, one pixel
-    var dst=input_a[select(k,0u,config.selectors.z!=0u)];
+    var dst=load_a(select(k,0u,config.selectors.z!=0u));
     for(var i=0u; i<list.y; i+=1u) {
-        let r=bitcast<vec4<u32>>(input_b[list.x+i]).x;
-        let bounds=bitcast<vec4<u32>>(input_b[r]);
+        let r=input_b[list.x+i].x;
+        let bounds=input_b[r];
         if id.x<bounds.x || id.x>bounds.y || id.y<bounds.z || id.y>bounds.w { continue; }
-        let cover=bitcast<vec4<u32>>(input_b[r+5u]);
+        let cover=input_b[r+5u];
         if cover.y!=0u {
-            let row=bitcast<vec4<u32>>(input_b[cover.x+id.y-bounds.z]);
+            let row=input_b[cover.x+id.y-bounds.z];
             if id.x<row.x || id.x>=row.y { continue; }
         }
-        let geo=input_b[r+1u];
-        let flags=bitcast<vec4<u32>>(input_b[r+2u]);
-        let op=input_b[r+3u];
-        let params=input_b[r+4u];
+        let geo=bitcast<vec4<f32>>(input_b[r+1u]);
+        let flags=input_b[r+2u];
+        let op=bitcast<vec4<f32>>(input_b[r+3u]);
+        let params=bitcast<vec4<f32>>(input_b[r+4u]);
         var dx=(f32(i32(id.x)+bitcast<i32>(flags.x))+0.5)/f32(w)-geo.x;
         var dy=(f32(i32(id.y)+bitcast<i32>(flags.y))+0.5)/f32(h)-geo.y;
         if config.header.x!=0u {
@@ -162,7 +162,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
         let lx=div_rn(barrier(params.w*dx)-barrier(params.z*dy),geo.z);
         let ly=div_rn(barrier(params.z*dx)+barrier(params.w*dy),geo.w);
         var sample=vec4<f32>(1.0,1.0,1.0,0.0);
-        let desc=bitcast<vec4<u32>>(input_b[r+6u]);
+        let desc=input_b[r+6u];
         if flags.z==16u {sample=fx_sample(desc,lx,ly);}
         else {sample.w=fx_pattern(flags.z,lx,ly,params.y);}
         var p=sample.w;

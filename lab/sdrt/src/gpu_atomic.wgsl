@@ -109,7 +109,7 @@ fn blend_pixel(k:u32)->vec4<f32> {
     return out;
 }
 fn levels_pixel(k:u32)->vec4<f32> {
-    let p=input_a[k];var out:vec4<f32>;
+    let p=load_a(k);var out:vec4<f32>;
     let il=config.parameters[0];let ih=config.parameters[1];let exponent=config.parameters[2];
     let ol=config.parameters[3];let oh=config.parameters[4];
     for(var c=0u;c<4u;c++) {
@@ -132,12 +132,12 @@ fn neighbor(k:u32,dx:i32,dy:i32)->vec4<f32> {
     // the tiled axes wrap (the node's width and height are powers of two)
     if (config.header.w&1u)!=0u {xx=bitcast<u32>(x)&(w-1u);}
     if (config.header.w&2u)!=0u {yy=bitcast<u32>(y)&(h-1u);}
-    return input_a[yy*w+xx];
+    return load_a(yy*w+xx);
 }
 // v · 0.5 + 0.5, the normal map's encoding of a unit vector.
 fn half_plus(v:f32)->f32 {return barrier(v*0.5)+0.5;}
 fn normal_pixel(k:u32)->vec4<f32> {
-    let c=input_a[k].x;
+    let c=load_a(k).x;
     let dx=c-neighbor(k,-1,0).x;let dy=c-neighbor(k,0,-1).x;
     let vx=-dx*config.values.x;let vy=-dy*config.values.y;
     let length=sqrt_rn(barrier(barrier(vx*vx)+barrier(vy*vy))+1.0);
@@ -153,7 +153,7 @@ fn sharpen_channel(c:f32,l:f32,r:f32,u:f32,d:f32)->f32 {
     return c+barrier(config.values.x*s);
 }
 fn sharpen_pixel(k:u32)->vec4<f32> {
-    let c=input_a[k];
+    let c=load_a(k);
     let l=neighbor(k,-1,0);let r=neighbor(k,1,0);let u=neighbor(k,0,-1);let d=neighbor(k,0,1);
     return vec4<f32>(
         sharpen_channel(c.x,l.x,r.x,u.x,d.x),
@@ -173,8 +173,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if config.header.x == 0u {
         store(k, config.values);
     } else if config.header.x == 1u {
-        let a = input_a[k];
-        let b = input_b[k];
+        let a = load_a(k);
+        let b = load_b(k);
         var v: vec4<f32>;
         for (var c = 0u; c < 4u; c++) {
             let s = config.selectors[c];
@@ -182,7 +182,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         store(k, v);
     } else {
-        let p = input_a[k];
+        let p = load_a(k);
         let w = config.values;
         // ((p0*w0 + p1*w1) + p2*w2) + p3*w3 and lerp(matte, g, alpha), rounded as on the CPU.
         var g = ((barrier(p.x * w.x) + barrier(p.y * w.y)) + barrier(p.z * w.z)) + barrier(p.w * w.w);

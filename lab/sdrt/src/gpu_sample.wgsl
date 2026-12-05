@@ -19,8 +19,8 @@ fn s_zero4() -> vec4<f32> {
 }
 
 fn s_texel(slot: u32, i: u32) -> vec4<f32> {
-    if slot == 0u { return input_a[i]; }
-    return input_b[i];
+    if slot == 0u { return load_a(i); }
+    return load_b(i);
 }
 
 fn s_is_nan(v: f32) -> bool {

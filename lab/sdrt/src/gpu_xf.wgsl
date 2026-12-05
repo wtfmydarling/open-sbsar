@@ -64,7 +64,7 @@ fn fetch_or(x: i32, y: i32, wrap_x: bool, wrap_y: bool, clamp_border: bool, matt
         else if clamp_border { yy = clamp(yy, 0, h - 1); }
         else { return matte; }
     }
-    return input_a[u32(yy * w + xx)];
+    return load_a(u32(yy * w + xx));
 }
 
 // The CPU's bilinear sum ((a*w0 + b*w1) + c*w2) + d*w3, each product and sum rounded.
@@ -97,7 +97,7 @@ fn sample(u: f32, v: f32, bilinear: bool, wrap_x: bool, wrap_y: bool, clamp_bord
         var yy = i32(floor(v * h));
         if wrap_x { xx = wrap_index(xx, wi); } else { xx = clamp(xx, 0, wi - 1); }
         if wrap_y { yy = wrap_index(yy, hi); } else { yy = clamp(yy, 0, hi - 1); }
-        return input_a[u32(yy * wi + xx)];
+        return load_a(u32(yy * wi + xx));
     }
     let x = barrier(u * w) - 0.5;
     let y = barrier(v * h) - 0.5;
@@ -150,7 +150,7 @@ fn permute_pixel(k: u32) -> vec4<f32> {
         sx = select(h - 1u - y, y, m.z > 0.0);
         sy = select(w - 1u - x, x, m.y > 0.0);
     }
-    return input_a[sy * source_desc().x + sx];
+    return load_a(sy * source_desc().x + sx);
 }
 
 // A channel's 16-bit code for the integer mip average: (v.clamp(0, 1) * 65535).round() as
@@ -178,7 +178,7 @@ fn halve_pixel(k: u32) -> vec4<f32> {
     var sum = vec4<u32>(0u);
     for (var dy = 0u; dy < ny; dy++) {
         for (var dx = 0u; dx < nx; dx++) {
-            let p = input_a[(y * ny + dy) * sw + x * nx + dx];
+            let p = load_a((y * ny + dy) * sw + x * nx + dx);
             acc = acc + p;
             sum = sum + vec4<u32>(mip_code(p.x), mip_code(p.y), mip_code(p.z), mip_code(p.w));
         }

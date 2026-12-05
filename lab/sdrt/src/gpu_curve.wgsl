@@ -9,7 +9,7 @@
 // 1 colour node, 8 + c curve c is empty.
 
 fn curve_entry(index: u32) -> f32 {
-    return input_b[index >> 2u][index & 3u];
+    return bitcast<f32>(input_b[index >> 2u][index & 3u]);
 }
 
 fn curve_eval(c: u32, x: f32) -> f32 {
@@ -33,7 +33,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let t = barrier(f32(id.x) + 0.5) / f32(w);
         s = vec4<f32>(t);
     } else {
-        s = input_a[k];
+        s = load_a(k);
     }
     if (config.header.w & 2u) == 0u {
         store(k, vec4<f32>(curve_eval(0u, s.x)));

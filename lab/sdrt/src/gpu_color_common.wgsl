@@ -162,7 +162,7 @@ fn fetch_b(x: i32, y: i32, wrap_x: bool, wrap_y: bool) -> vec4<f32> {
     var yy = clamp(y, 0, h - 1);
     if wrap_x { xx = b_wrap(x, w); }
     if wrap_y { yy = b_wrap(y, h); }
-    return input_b[u32(yy * w + xx)];
+    return load_b(u32(yy * w + xx));
 }
 
 // The CPU's ((a*w0 + b*w1) + c*w2) + d*w3, each product and sum rounded.

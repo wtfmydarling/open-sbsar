@@ -73,8 +73,10 @@ Diagnostics:
 Device memory:
 - Compact storage: a node's result is packed into its own format once computed (gray 8-bit 1 byte
   per pixel, gray 16-bit 2, gray 16f/32f 4, colour 8/16-bit 4/8; colour 16f/32f stay RGBA f32;
-  images from 256² up) and expanded to RGBA f32 only while a pass reads it (`gpu_pack.wgsl`,
-  `gpu_unpack.wgsl`). The packing kernel flags any pixel that would not expand to the same bits
+  images from 256² up; `gpu_pack.wgsl`). Kernels read packed images in place: bindings 1 and 2
+  are word arrays, `load_a` / `load_b` / `image_pixel` decode by the binding's kind
+  (`Config.kinds`, or the slot descriptor for packed and separately bound PP inputs), so no
+  expansion buffers exist. The packing kernel flags any pixel that would not expand to the same bits
   (a warning at the end of the render). `SDRT_GPU_PACK=0` turns packing off,
   `SDRT_GPU_PACK_CHECK=1` reads the flag after every packing and stops at the node.
 - Released buffers are submitted and freed once 256 MiB of them are pending; uploads are written

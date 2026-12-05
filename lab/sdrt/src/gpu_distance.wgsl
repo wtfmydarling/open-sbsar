@@ -23,7 +23,7 @@ fn wrap_y() -> bool { return (config.header.w & 2u) != 0u; }
 
 // The nearest mask pixel index stored at pixel idx of input_a, or -1.
 fn near_at(idx: u32) -> i32 {
-    let p = input_a[idx];
+    let p = load_a(idx);
     if (config.header.w & 4u) != 0u {
         var m = p.x;
         if (config.header.w & 8u) != 0u { m = p.w; }
@@ -144,17 +144,17 @@ fn shade_pixel(k: u32) -> vec4<f32> {
         }
     }
     if (config.header.w & 64u) == 0u { return vec4<f32>(v, v, v, 1.0); }
-    let here = input_b[k];
+    let here = load_b(k);
     if (config.header.w & 128u) != 0u {
         // combine: the falloff goes to alpha only for colour
         var p = here;
-        if nk >= 0 { p = input_b[nk]; }
+        if nk >= 0 { p = load_b(u32(nk)); }
         var q = here;
         if within { q = p; }
         if (config.header.w & 512u) != 0u { return vec4<f32>(q.x, q.y, q.z, p.w * v); }
         return p * v;
     }
-    if within { return input_b[nk]; }
+    if within { return load_b(u32(nk)); }
     return here;
 }
 

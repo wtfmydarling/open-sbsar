@@ -7,10 +7,11 @@ struct Config {
     selectors: vec4<u32>,
     options: vec4<u32>, // format, color, packed inputs, input count
     parameters: array<vec4<f32>,5>, // node-specific constants
+    kinds: vec4<u32>, // packing kinds: x = input_a, y = input_b
 }
 @group(0) @binding(0) var<storage, read> config: Config;
-@group(0) @binding(1) var<storage, read> input_a: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> input_b: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> input_a: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> input_b: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read_write> output: array<vec4<f32>>;
 // q/(2^bits-1) is the repeating binary fraction .qqqq... . Construct
 // its correctly rounded f32 representation instead of an approximate GPU reciprocal.
@@ -361,10 +362,77 @@ fn unorm16_code(v: f32) -> u32 {
 // gpu_atomic.wgsl, and gpu_pp.rs prepends it to every Pixel Processor shader, so the
 // helpers above and image_pixel below are shared by all GPU kernels.
 
+fn unorm16_float4(q: vec4<u32>) -> vec4<f32> {
+    let k = firstLeadingBit(max(q, vec4<u32>(1u)));
+    let s = ((q << vec4<u32>(16u)) | q) << (vec4<u32>(15u) - k);
+    let mant = (s >> vec4<u32>(8u)) + ((s >> vec4<u32>(7u)) & vec4<u32>(1u));
+    let f = bitcast<vec4<f32>>(((k + vec4<u32>(111u)) << vec4<u32>(23u)) | (mant & vec4<u32>(0x7fffffu)));
+    return select(select(f, vec4<f32>(0.0), q == vec4<u32>(0u)), vec4<f32>(1.0), q == vec4<u32>(65535u));
+}
+fn unpack_word_index(kind: u32, k: u32) -> u32 {
+    switch kind {
+        case 1u: { return k >> 4u; }
+        case 2u: { return k >> 3u; }
+        case 3u, 4u: { return k >> 2u; }
+        case 5u: { return k >> 1u; }
+        default: { return k; }
+    }
+}
+fn unpack_pixel(kind: u32, k: u32, v: vec4<u32>) -> vec4<f32> {
+    if kind == 3u {
+        let g = bitcast<f32>(v[k & 3u]);
+        return vec4<f32>(g, g, g, 1.0);
+    }
+    var q: vec4<u32>;
+    switch kind {
+        case 1u: {
+            let w = v[(k >> 2u) & 3u];
+            q = vec4<u32>(((w >> (8u * (k & 3u))) & 255u) * 257u);
+        }
+        case 2u: {
+            let w = v[(k >> 1u) & 3u];
+            q = vec4<u32>((w >> (16u * (k & 1u))) & 65535u);
+        }
+        case 4u: {
+            let w = v[k & 3u];
+            q = vec4<u32>(w & 255u, (w >> 8u) & 255u, (w >> 16u) & 255u, w >> 24u) * 257u;
+        }
+        case 5u: {
+            let odd = (k & 1u) != 0u;
+            let a = select(v.x, v.z, odd);
+            let b = select(v.y, v.w, odd);
+            q = vec4<u32>(a & 65535u, a >> 16u, b & 65535u, b >> 16u);
+        }
+        default: {
+            return bitcast<vec4<f32>>(v);
+        }
+    }
+    let r = unorm16_float4(q);
+    if kind <= 2u { return vec4<f32>(r.x, r.x, r.x, 1.0); }
+    return r;
+}
+fn load_a_at(base: u32, kind: u32, k: u32) -> vec4<f32> {
+    if kind == 0u { return bitcast<vec4<f32>>(input_a[base + k]); }
+    return unpack_pixel(kind, k, input_a[base + unpack_word_index(kind, k)]);
+}
+fn load_a(k: u32) -> vec4<f32> {
+    return load_a_at(0u, config.kinds.x, k);
+}
+fn load_b(k: u32) -> vec4<f32> {
+    let kind = config.kinds.y;
+    if kind == 0u { return bitcast<vec4<f32>>(input_b[k]); }
+    return unpack_pixel(kind, k, input_b[unpack_word_index(kind, k)]);
+}
+
 // Input slot `slot`, pixel k: packed inputs (more than two, options.z) are addressed through
 // the descriptors in input_b; otherwise slot 0 is input_a and slot 1 input_b.
 fn image_pixel(slot:u32,k:u32)->vec4<f32> {
-    if config.options.z!=0u {return input_a[bitcast<vec4<u32>>(input_b[slot*2u+1u]).x+k];}
-    if slot==0u {return input_a[k];} return input_b[k];
+    var kind=config.kinds.x;
+    var v:vec4<u32>;
+    if config.options.z!=0u {let m=input_b[slot*2u+1u];kind=m.y;v=input_a[m.x+unpack_word_index(kind,k)];}
+    else if slot==0u {v=input_a[unpack_word_index(kind,k)];}
+    else {kind=config.kinds.y;v=input_b[unpack_word_index(kind,k)];}
+    if kind==0u {return bitcast<vec4<f32>>(v);}
+    return unpack_pixel(kind,k,v);
 }
 

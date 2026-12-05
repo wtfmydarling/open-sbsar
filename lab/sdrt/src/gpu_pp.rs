@@ -1232,7 +1232,7 @@ impl Compiler<'_> {
 }
 
 /// A generated PP shader: its WGSL (the pipeline cache key) and the per-node values the shader
-/// reads from `config.lits` (appended to the 40 Config words at dispatch).
+/// reads from `config.lits` (appended to the 44 Config words at dispatch).
 pub struct Shader {
     pub text: String,
     pub lits: Vec<u32>,
@@ -1864,7 +1864,7 @@ fn compile_inner(f: &Func, input: &dyn Fn(u32) -> Value, vp: &dyn Fn(usize) -> V
             limit = limit.min(flow_lines.saturating_sub(1));
         }
         let prelude = include_str!("gpu_prelude.wgsl").split("@compute").next().unwrap();
-        // PP shaders read their per-node values from words 40.. of the Config binding
+        // PP shaders read their per-node values from words 44.. of the Config binding
         let at = prelude.find("struct Config {").and_then(|s| prelude[s..].find("\n}").map(|e| s + e)).ok_or("prelude without Config")?;
         let mut base = format!("{}\n    lits: array<u32>, // PP per-node values (gpu_pp.rs Shader::lits){}", &prelude[..at], &prelude[at..]);
         if [&decls, &initial_lines, &body].iter().any(|t| t.contains("expf_rn(")) {

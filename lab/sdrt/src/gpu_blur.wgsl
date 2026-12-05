@@ -33,7 +33,7 @@ fn box_pixel(k: u32) -> vec4<f32> {
     // acc[c] += p[c] * wt from 0.0, in tap order
     var acc = s_zero4();
     for (var i = 0u; i < taps.y; i++) {
-        let e = input_b[taps.x + i];
+        let e = bitcast<vec4<f32>>(input_b[taps.x + i]);
         let t = i32(e.x);
         var p: vec4<f32>;
         if along_y { p = s_fetch(0u, config.selectors, i32(x), i32(y) + t, wrap); }
@@ -54,7 +54,7 @@ fn fetches_pixel(k: u32) -> vec4<f32> {
     let wrap = wrap_bits();
     var acc = s_zero4();
     for (var i = 0u; i < taps.y; i++) {
-        let e = input_b[taps.x + i];
+        let e = bitcast<vec4<f32>>(input_b[taps.x + i]);
         acc = acc + barrier4(s_bilinear_or(0u, config.selectors, u + e.x, v, wrap) * e.y);
     }
     return acc;

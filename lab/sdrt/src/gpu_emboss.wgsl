@@ -39,7 +39,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         gy = barrier(c - emboss_height(sample_b(u, barrier(v - config.extra.y), wrap_x, wrap_y)));
     }
     let s = barrier(barrier(barrier(config.values.x * gx) * config.values.z) + barrier(barrier(config.values.y * gy) * config.values.w));
-    let p = input_a[k];
+    let p = load_a(k);
     var col = config.parameters[1];
     if s > 0.0 { col = config.parameters[0]; }
     let q = vec4<f32>(p.x + barrier(s * col.x), p.y + barrier(s * col.y), p.z + barrier(s * col.z), p.w);
