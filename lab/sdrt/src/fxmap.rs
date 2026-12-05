@@ -89,12 +89,67 @@ fn sample_rotation(rot: f32, nearest_image: bool) -> (f32, f32) {
     }
 }
 
+/// One pattern input's mip chain: full images (CPU render and functions that sample inputs), or
+/// metadata only (GPU pattern path: level sizes, colour flag, graph node and deduplication key).
+enum InputChain {
+    Host(Vec<std::sync::Arc<Image>>),
+    #[cfg(feature = "gpu")]
+    Device {
+        node: usize,
+        key: usize,
+        color: bool,
+        levels: Vec<(usize, usize)>,
+    },
+}
+
+impl InputChain {
+    fn len(&self) -> usize {
+        match self {
+            InputChain::Host(v) => v.len(),
+            #[cfg(feature = "gpu")]
+            InputChain::Device { levels, .. } => levels.len(),
+        }
+    }
+    fn level_size(&self, level: usize) -> (usize, usize) {
+        match self {
+            InputChain::Host(v) => (v[level].w, v[level].h),
+            #[cfg(feature = "gpu")]
+            InputChain::Device { levels, .. } => levels[level],
+        }
+    }
+    fn color(&self) -> bool {
+        match self {
+            InputChain::Host(v) => v[0].color,
+            #[cfg(feature = "gpu")]
+            InputChain::Device { color, .. } => *color,
+        }
+    }
+    fn host(&self) -> &[std::sync::Arc<Image>] {
+        match self {
+            InputChain::Host(v) => v,
+            #[cfg(feature = "gpu")]
+            InputChain::Device { .. } => unreachable!("pixel access on metadata-only chain"),
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn mip_dims(w0: usize, h0: usize) -> Vec<(usize, usize)> {
+    let mut v = vec![(w0, h0)];
+    while v.last().unwrap().0 > 1 || v.last().unwrap().1 > 1 {
+        let &(w, h) = v.last().unwrap();
+        v.push(((w / 2).max(1), (h / 2).max(1)));
+    }
+    v
+}
+
 /// What a parameter function of a tree node sees.
 struct QuadEnv<'a> {
     rt: &'a Runtime<'a>,
     /// The FX-Map's pattern inputs: its functions can sample them (ops 51/52).
-    inputs: &'a [std::sync::Arc<Vec<std::sync::Arc<Image>>>],
+    inputs: &'a [std::sync::Arc<InputChain>],
     input_formats: &'a [u32],
+    sampled_device: Option<&'a std::sync::atomic::AtomicBool>,
     state: u32,
     number: f32,
     depth: f32,
@@ -147,7 +202,20 @@ impl Env for QuadEnv<'_> {
     fn sample(&mut self, input: usize, pos: [f32; 2], color: bool, nearest: bool) -> [f32; 4] {
         // an FX-Map function sampling a pattern input (officeceilingsubstance001 node 401): as in a
         // pixel processor, nearest unless the filter operand is 1, tiling on both axes
-        let Some(img) = self.inputs.get(input).and_then(|c| c.first()) else { return [0.0; 4] };
+        let Some(chain) = self.inputs.get(input) else { return [0.0; 4] };
+        let img = match chain.as_ref() {
+            InputChain::Host(v) => match v.first() {
+                Some(im) => im.as_ref(),
+                None => return [0.0; 4],
+            },
+            #[cfg(feature = "gpu")]
+            InputChain::Device { .. } => {
+                if let Some(flag) = self.sampled_device {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return [0.0; 4];
+            }
+        };
         // functions run on the CPU: exact float bilinear weights, not the texture unit's
         // (scratch/fb/fxsamp.py: 18/18 bit-exact; 1/256 weights up to 6e-4, UNORM integers 2e-3).
         // SDRT_FXSAMPLE=256 | tex for the other rules
@@ -490,6 +558,7 @@ struct Ctx<'a> {
     rt: &'a Runtime<'a>,
     p: &'a Program,
     out: Image,
+    target_size: (usize, usize),
     color: bool,
     /// 8-bit color targets quantize the premultiplied fragment before blending, and the target
     /// after each layer. Higher precision formats use a different accumulation path.
@@ -502,9 +571,11 @@ struct Ctx<'a> {
     /// Render and tiling ROIs (x0, x1, y0, y1) in FX-Map space, when the node has a render ROI.
     roi: Option<([f32; 4], [f32; 4])>,
     wrap: (bool, bool),
-    /// Pattern inputs as mip chains (level 0 = the image).
-    inputs: std::sync::Arc<Vec<std::sync::Arc<Vec<std::sync::Arc<Image>>>>>,
+    /// Pattern inputs as mip chains (level 0 = the image, or metadata on the GPU path).
+    inputs: std::sync::Arc<Vec<std::sync::Arc<InputChain>>>,
     input_formats: Vec<u32>,
+    /// Set when a tree function attempts to sample a metadata-only pattern input.
+    sampled_device: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     funcs: std::cell::RefCell<FxMap<usize, std::sync::Arc<Func>>>,
     /// weight(depth) for depths 0..64
     weights: Vec<f32>,
@@ -593,7 +664,7 @@ impl<'a> Ctx<'a> {
             }
             std::sync::Arc::new(Func::decode(self.p, off))
         }).clone();
-        let mut env = QuadEnv { rt: self.rt, inputs: &self.inputs, input_formats: &self.input_formats, state: st.seed & M24, number: st.number, depth: st.depth as f32, pos: st.center, lcg, full_rand, filter: 0, track: self.track.as_ref() };
+        let mut env = QuadEnv { rt: self.rt, inputs: &self.inputs, input_formats: &self.input_formats, sampled_device: self.sampled_device.as_deref(), state: st.seed & M24, number: st.number, depth: st.depth as f32, pos: st.center, lcg, full_rand, filter: 0, track: self.track.as_ref() };
         let v = Eval::run_with_vars_in(&f, &mut env, &mut self.vars.borrow_mut(), &mut self.bufs.borrow_mut());
         if let Some(t0) = t0 {
             if crate::env_once!("SDRT_FXPROF").as_deref() == Ok("2") {
@@ -679,6 +750,7 @@ impl<'a> Ctx<'a> {
             rt: self.rt,
             p: self.p,
             out: Image::new(1, 1, self.color, [0.0; 4]),
+            target_size: self.target_size,
             color: self.color,
             quantized_color: self.quantized_color,
             quantized_gray: self.quantized_gray,
@@ -689,6 +761,7 @@ impl<'a> Ctx<'a> {
             wrap: self.wrap,
             inputs: self.inputs.clone(),
             input_formats: self.input_formats.clone(),
+            sampled_device: self.sampled_device.clone(),
             funcs: Default::default(),
             weights: self.weights.clone(),
             bufs: Default::default(),
@@ -710,7 +783,7 @@ impl<'a> Ctx<'a> {
     /// DrawRecs or traversing identical subtree copies. Used to decide before collecting whether
     /// a node will exceed the GPU draw budget and should fall back immediately to CPU.
     fn estimate_draws(&self, off: usize, st: State, limit: usize) -> usize {
-        if off == 0 || st.depth > 64 {
+        if off == 0 || st.depth > 64 || self.sampled_device.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
             return 0;
         }
         let p = self.p;
@@ -788,6 +861,9 @@ impl<'a> Ctx<'a> {
                     let vars_snap = self.vars.borrow().clone();
                     count = self.eval_with(p.w(o) as usize, &fst, ITER_COUNT_LCG).as_f().max(0.0) as usize;
                     *self.vars.borrow_mut() = vars_snap;
+                    if self.sampled_device.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return 0;
+                    }
                     o += 4;
                 }
                 let c1 = p.w(o) as usize;
@@ -812,6 +888,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn node(&mut self, off: usize, st: State) {
+        if self.sampled_device.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            return;
+        }
         if st.depth >= 64 || self.call_depth >= 64 {
             crate::cap_hit("fx node depth");
             return;
@@ -906,6 +985,9 @@ impl<'a> Ctx<'a> {
                         // Iterate's seed (lab/py/itercount*.py)
                         let fst = if crate::env_once!("SDRT_CNTPARENT").is_ok() { parent } else { st };
                         count = self.eval_with(p.w(o) as usize, &fst, ITER_COUNT_LCG).as_f().max(0.0) as u32;
+                        if self.sampled_device.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                            return;
+                        }
                         // a speculative task with a large count that may come from a variable an
                         // earlier task sets: stop speculating (see `spec`)
                         if count > 65_536 {
@@ -1160,9 +1242,9 @@ impl<'a> Ctx<'a> {
         let scale = self.roi.map_or(1.0, |(r, _)| (r[1] - r[0]).abs().max((r[3] - r[2]).abs()));
         let near_mip = crate::env_once!("SDRT_NEARMIP").is_ok();
         let level = if src == 2 && (filter == 0 || (filter == 2 && near_mip)) {
-            let img = &self.inputs[index as usize][0];
-            let tx = img.w as f32 / (sz[0].abs() / scale * w as f32);
-            let ty = img.h as f32 / (sz[1].abs() / scale * h as f32);
+            let (iw, ih) = self.inputs[index as usize].level_size(0);
+            let tx = iw as f32 / (sz[0].abs() / scale * w as f32);
+            let ty = ih as f32 / (sz[1].abs() / scale * h as f32);
             let mode = crate::env_once!("SDRT_FXMIP");
             let texels = if mode.as_deref() == Ok("axis") {
                 tx.max(ty)
@@ -1275,7 +1357,7 @@ impl<'a> Ctx<'a> {
             let p = pattern(index, lx, ly, suppl);
             [1.0, 1.0, 1.0, p]
         } else {
-            let chain = &self.inputs[index as usize];
+            let chain = self.inputs[index as usize].host();
             let img = &chain[level.min(chain.len() - 1)];
             let (u, v) = ((lx + 1.0) / 2.0, (ly + 1.0) / 2.0);
             if filter == 2 { img.nearest_border(u, v) } else { img.bilinear_border(u, v, self.input_formats[index as usize]) }
@@ -1285,7 +1367,7 @@ impl<'a> Ctx<'a> {
                 eprintln!("pixdbg k {} local ({:.4}, {:.4}) src {} idx {} level {} filter {} sample {:?} op {:?} w {}", k, lx, ly, src, index, level, filter, s, op, weight);
             }
         }
-        let gray_from_color = src != 1 && self.inputs[index as usize][0].color;
+        let gray_from_color = src != 1 && self.inputs[index as usize].color();
         let dst = &mut self.out.px[k];
         if self.color {
             let a = op.get(3).copied().unwrap_or(1.0) * s[3] * weight;
@@ -1511,6 +1593,9 @@ fn traverse_parallel(ctx: &mut Ctx, root_off: usize, root: State, node: usize) -
         ctx.node(root_off, root);
         let mut items = ctx.collect.take().unwrap();
         ctx.split_at = u32::MAX;
+        if ctx.sampled_device.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return true;
+        }
         if ctx.snap_budget == 0 {
             // too many distinct variable states to keep: sequential
             if dbg {
@@ -1574,7 +1659,7 @@ fn traverse_parallel(ctx: &mut Ctx, root_off: usize, root: State, node: usize) -
                 .map(|(w, chunk)| {
                     let (mut out, mut ext, mut wrote) = (Vec::with_capacity(chunk.len()), vec![], vec![]);
                     for &(i, off, st, si) in chunk {
-                        if abort.load(Ordering::Relaxed) {
+                        if abort.load(Ordering::Relaxed) || w.sampled_device.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
                             break;
                         }
                         w.vars.borrow_mut().clone_from(&snaps[si as usize]);
@@ -1593,6 +1678,9 @@ fn traverse_parallel(ctx: &mut Ctx, root_off: usize, root: State, node: usize) -
                     (out, ext, wrote, std::mem::take(&mut w.unsupported))
                 })
                 .collect();
+            if w_sampled(&ctx) {
+                return true;
+            }
             if runaway.load(Ordering::Relaxed) {
                 ok = false;
                 break;
@@ -1645,6 +1733,9 @@ fn traverse_parallel(ctx: &mut Ctx, root_off: usize, root: State, node: usize) -
             if let (Some(d), Some(n0)) = (ctx.deferred.as_mut(), def0) {
                 d.truncate(n0);
             }
+            if w_sampled(&ctx) {
+                return true;
+            }
             if runaway.load(Ordering::Relaxed) {
                 // a speculative task ran away: sequential, no deeper attempt
                 if dbg {
@@ -1668,18 +1759,59 @@ fn traverse_parallel(ctx: &mut Ctx, root_off: usize, root: State, node: usize) -
     false
 }
 
+fn w_sampled(ctx: &Ctx) -> bool {
+    ctx.sampled_device.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 pub fn render(rt: &mut Runtime, n: &Node, seed: u32) -> Image {
-    match render_inner(rt, n, seed, false) {
+    match render_inner(rt, n, seed, false, false, None) {
         Rendered::Cpu(im) => im,
         Rendered::Gpu(_) => unreachable!(),
     }
 }
 
+/// Sentinel error returned by `prepare_gpu` when `device_inputs` was true and a tree function
+/// sampled a pattern input (`QuadEnv::sample`); `try_gpu_fxmap` then materializes the inputs.
+#[cfg(feature = "gpu")]
+pub const SAMPLED_INPUT: &str = "function sampled input";
+
+/// How an FX-Map's initial canvas is supplied to the GPU kernel.
+pub enum GpuBackground {
+    /// Uniform fill pixel (1x1 upload on GPU, selectors.z = 1 on chunk 0).
+    Uniform([f32; 4]),
+    /// Resident GPU node (already at the node's size, matching colour and quantization, finite).
+    Node(usize),
+    /// Host image to upload.
+    Image(Image),
+}
+
+/// One pattern mip level read directly by `gpu_fxmap.wgsl` from a bound GPU buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatternRef {
+    pub node: usize,
+    pub format: u32,
+    pub color: bool,
+    pub level: usize,
+    pub w: u32,
+    pub h: u32,
+}
+
+pub struct GpuTable {
+    /// Host-built tile table (`input_b`): records only on the GPU-mips path, or records + texels
+    /// on the host-materialized fallback.
+    pub records: Image,
+    /// Distinct GPU pattern `(node, format, color, level)` entries referenced by this chunk.
+    pub patterns: Vec<PatternRef>,
+    /// Indices in `records.px` (`r + 6`) whose `[0]` holds a `patterns` index to be resolved to
+    /// `(base_vec4, kind, buf_idx)` once GPU pattern buffers are prepared.
+    pub patch_descs: Vec<usize>,
+}
+
 pub struct GpuPlan {
     /// draws Gaussian patterns (the kernel's f64 variant, `gaussian_source`)
     pub gaussian: bool,
-    pub background: Image,
-    pub tables: Vec<Image>,
+    pub background: GpuBackground,
+    pub tables: Vec<GpuTable>,
     pub tiles_x: u32,
     pub roi: Option<[f32; 4]>,
 }
@@ -1714,9 +1846,9 @@ pub fn gaussian_source() -> &'static str {
 }
 
 #[cfg(feature = "gpu")]
-pub fn prepare_gpu(rt: &mut Runtime, n: &Node, seed: u32) -> Result<GpuPlan, String> {
+pub fn prepare_gpu(rt: &mut Runtime, n: &Node, seed: u32, device_inputs: bool, bg_node: Option<usize>) -> Result<GpuPlan, String> {
     let t0 = std::time::Instant::now();
-    let res = match render_inner(rt, n, seed, true) {
+    let res = match render_inner(rt, n, seed, true, device_inputs, bg_node) {
         Rendered::Gpu(p) => p,
         Rendered::Cpu(_) => unreachable!(),
     };
@@ -1726,7 +1858,7 @@ pub fn prepare_gpu(rt: &mut Runtime, n: &Node, seed: u32) -> Result<GpuPlan, Str
     res
 }
 
-fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool) -> Rendered {
+fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool, device_inputs: bool, bg_node: Option<usize>) -> Rendered {
     let t_render = std::time::Instant::now();
     let (d0, n0, s0) = (PROF_DRAW_NS.load(std::sync::atomic::Ordering::Relaxed), PROF_DRAWS.load(std::sync::atomic::Ordering::Relaxed), PROF_SPLATS.load(std::sync::atomic::Ordering::Relaxed));
     if crate::env_once!("SDRT_FXLOG").is_ok() {
@@ -1742,33 +1874,65 @@ fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool) -> Ren
         (four(r), t)
     });
     let fill = if n.color { bg.as_ref().map_or([0.0; 4], |v| [v[0], v[1], v[2], v[3]]) } else { Image::gray(bg.as_ref().map_or(0.0, |v| v[0])) };
-    let mut out = Image::new(w, h, n.color, fill);
-    if let crate::program::Slot::Input(k) = n.param("background") {
-        out = rt.images[*k].as_ref().map_or(out.clone(), |im| im.resized(w, h));
-    }
     let quantized_color = n.color && n.format() == 0 && crate::env_once!("SDRT_FX8_QUANT").as_deref() != Ok("0");
     let quantized_gray = !n.color && n.format() == 0 && crate::env_once!("SDRT_FX8_QUANT").as_deref() != Ok("0");
-    if quantized_color || quantized_gray { out.quantize(0); }
-    let inputs: Vec<std::sync::Arc<Vec<std::sync::Arc<Image>>>> = {
-        // one mip chain per distinct (image, format): inputs that are the same image (one node
-        // connected several times, or identical uniform expansions) share it; its level 0 is the
-        // image itself (8192² inputs: 1 GiB each not copied)
-        let mut built: Vec<(std::sync::Arc<Image>, u32, std::sync::Arc<Vec<std::sync::Arc<Image>>>)> = vec![];
-        n.inputs
-            .iter()
-            .map(|&k| {
-                let fmt = rt.p.nodes[k].format();
-                let Some(img) = rt.images[k].clone() else {
-                    return std::sync::Arc::new(crate::image::mips_shared(std::sync::Arc::new(Image::new(1, 1, false, [0.0; 4])), fmt));
-                };
-                if let Some((_, _, chain)) = built.iter().find(|(s, f, _)| std::sync::Arc::ptr_eq(s, &img) && *f == fmt) {
-                    return chain.clone();
-                }
-                let chain = std::sync::Arc::new(crate::image::mips_shared(img.clone(), fmt));
-                built.push((img, fmt, chain.clone()));
-                chain
-            })
-            .collect()
+    let (out, mut gpu_bg) = if gpu_collect {
+        if let Some(bk) = bg_node {
+            (Image::new(1, 1, n.color, [0.0; 4]), Some(GpuBackground::Node(bk)))
+        } else if let crate::program::Slot::Input(k) = n.param("background") {
+            if let Some(im) = rt.images[*k].as_ref() {
+                let mut bg_im = im.resized(w, h);
+                if quantized_color || quantized_gray { bg_im.quantize(0); }
+                (bg_im, None)
+            } else {
+                let mut one = Image::new(1, 1, n.color, fill);
+                if quantized_color || quantized_gray { one.quantize(0); }
+                (one, None)
+            }
+        } else {
+            let mut one = Image::new(1, 1, n.color, fill);
+            if quantized_color || quantized_gray { one.quantize(0); }
+            (one, None)
+        }
+    } else {
+        let mut out = Image::new(w, h, n.color, fill);
+        if let crate::program::Slot::Input(k) = n.param("background") {
+            out = rt.images[*k].as_ref().map_or(out.clone(), |im| im.resized(w, h));
+        }
+        if quantized_color || quantized_gray { out.quantize(0); }
+        (out, None)
+    };
+    let inputs: Vec<std::sync::Arc<InputChain>> = {
+        #[cfg(feature = "gpu")]
+        if gpu_collect && device_inputs {
+            let mut built: Vec<((usize, usize, u32), std::sync::Arc<InputChain>)> = vec![];
+            n.inputs
+                .iter()
+                .map(|&k| {
+                    let fmt = rt.p.nodes[k].format();
+                    let (iw, ih, icolor) = rt.gpu_image_info(k).expect("FX-Map GPU input info");
+                    let id_key = if rt.gpu.as_ref().unwrap().size(k).is_some() {
+                        (0usize, k, fmt)
+                    } else {
+                        (1usize, std::sync::Arc::as_ptr(rt.images[k].as_ref().unwrap()) as usize, fmt)
+                    };
+                    if let Some((_, chain)) = built.iter().find(|(id, _)| *id == id_key) {
+                        return chain.clone();
+                    }
+                    let key = built.len();
+                    let chain = std::sync::Arc::new(InputChain::Device { node: k, key, color: icolor, levels: mip_dims(iw, ih) });
+                    built.push((id_key, chain.clone()));
+                    chain
+                })
+                .collect()
+        } else {
+            build_host_chains(rt, n)
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = device_inputs;
+            build_host_chains(rt, n)
+        }
     };
     let md = max_depth(rt.p, n.data, 0, &mut vec![]);
     let rtr: &Runtime = rt;
@@ -1783,9 +1947,9 @@ fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool) -> Ren
     scan_groups(rt.p, n.data, &mut std::collections::HashSet::new(), &mut acc);
     let (kinds, has_img, dyn_img) = acc;
     if gpu_collect {
-        let reason = if out.color != n.color { Some("background colour differs from node") }
+        let reason = if gpu_bg.is_none() && out.color != n.color { Some("background colour differs from node") }
             else if kinds.contains(&4) && !gpu_f64(rt) { Some("Gaussian requires CPU expf (no GPU f64)") }
-            else if out.px.iter().flatten().any(|x| !x.is_finite()) { Some("non-finite background") }
+            else if gpu_bg.is_none() && out.px.iter().flatten().any(|x| !x.is_finite()) { Some("non-finite background") }
             else if let Some((r, t)) = roi {
                 // the GPU computes FX-space pixel positions with the CPU's f32 formula at any
                 // magnitude (tudor: renderroi and tilingroi (-15.5, 16.5)); tiling copies have
@@ -1804,18 +1968,30 @@ fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool) -> Ren
     }
     let ngroups = kinds.len() + has_img as usize;
     let regroup = crate::env_once!("SDRT_FXORDER").as_deref() != Ok("trav") && (ngroups > 1 || dyn_img);
-    let mut ctx = Ctx { gpu_collect, deferred: if regroup || gpu_collect { Some(vec![]) } else { None }, collect: None, snaps: vec![], snap_budget: 0, spec: None, work: 0, visits: 0, track: None, call_depth: 0, split_at: u32::MAX, no_snap: crate::env_once!("SDRT_SNAP").is_err() && crate::env_once!("SDRT_SNAPLX").is_err() && crate::env_once!("SDRT_FXWRAPC").is_err(), rt: rtr, p: rtr.p, out, color: n.color, quantized_color, quantized_gray, max_depth: md, hurst, opmult, roi, wrap: (n.b3 & 1 != 0, n.b3 & 2 != 0), inputs: std::sync::Arc::new(inputs), input_formats, funcs: Default::default(), weights: vec![], bufs: Default::default(), vars: std::cell::RefCell::new(rtr.node_vars.clone()), unsupported: vec![] };
+    let sampled_device = (gpu_collect && device_inputs).then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let mut ctx = Ctx { gpu_collect, deferred: if regroup || gpu_collect { Some(vec![]) } else { None }, collect: None, snaps: vec![], snap_budget: 0, spec: None, work: 0, visits: 0, track: None, call_depth: 0, split_at: u32::MAX, no_snap: crate::env_once!("SDRT_SNAP").is_err() && crate::env_once!("SDRT_SNAPLX").is_err() && crate::env_once!("SDRT_FXWRAPC").is_err(), rt: rtr, p: rtr.p, out, target_size: (w, h), color: n.color, quantized_color, quantized_gray, max_depth: md, hurst, opmult, roi, wrap: (n.b3 & 1 != 0, n.b3 & 2 != 0), inputs: std::sync::Arc::new(inputs), input_formats, sampled_device, funcs: Default::default(), weights: vec![], bufs: Default::default(), vars: std::cell::RefCell::new(rtr.node_vars.clone()), unsupported: vec![] };
     ctx.weights = (0..64).map(|d| ctx.weight_calc(d)).collect();
     let root = State { depth: 0, center: [0.5, 0.5], seed: seed & M24, branch: [0.0, 0.0], number: 0.0 };
-    if gpu_collect && ctx.estimate_draws(n.data, root, GPU_DRAW_LIMIT) >= GPU_DRAW_LIMIT {
-        return Rendered::Gpu(Err("draw collection budget".into()));
+    if gpu_collect {
+        let est = ctx.estimate_draws(n.data, root, GPU_DRAW_LIMIT);
+        #[cfg(feature = "gpu")]
+        if w_sampled(&ctx) {
+            return Rendered::Gpu(Err(SAMPLED_INPUT.into()));
+        }
+        if est >= GPU_DRAW_LIMIT {
+            return Rendered::Gpu(Err("draw collection budget".into()));
+        }
     }
     let par = traverse_parallel(&mut ctx, n.data, root, n.index);
     if crate::env_once!("SDRT_TIME").is_ok() {
         eprintln!("fxnode {} traverse_parallel: {}", n.index, par);
     }
-    if !par {
+    if !par && !w_sampled(&ctx) {
         ctx.node(n.data, root);
+    }
+    #[cfg(feature = "gpu")]
+    if w_sampled(&ctx) {
+        return Rendered::Gpu(Err(SAMPLED_INPUT.into()));
     }
     if let Some(mut d) = ctx.deferred.take() {
         let nin = ctx.inputs.len().max(1) as u32;
@@ -1823,7 +1999,14 @@ fn render_inner(rt: &mut Runtime, n: &Node, seed: u32, gpu_collect: bool) -> Ren
         if gpu_collect {
             let t_plan = std::time::Instant::now();
             let plan = gpu_plan(&ctx, &d);
-            let background = std::mem::replace(&mut ctx.out, Image::new(0, 0, false, [0.0; 4]));
+            let bg_img = std::mem::replace(&mut ctx.out, Image::new(0, 0, false, [0.0; 4]));
+            let background = gpu_bg.take().unwrap_or_else(|| {
+                if (bg_img.w, bg_img.h) == (1, 1) && (w, h) != (1, 1) {
+                    GpuBackground::Uniform(bg_img.px[0])
+                } else {
+                    GpuBackground::Image(bg_img)
+                }
+            });
             if crate::env_once!("SDRT_TIME").is_ok() {
                 eprintln!("fxnode {} gpu_plan: {:.3}s, draws: {}, result: {:?}", n.index, t_plan.elapsed().as_secs_f64(), d.len(), plan.as_ref().err());
             }
@@ -1873,6 +2056,28 @@ const CHUNK_IMAGES: usize = 96_000_000;
 const TOTAL_TABLES: usize = 128_000_000;
 const MAX_CHUNKS: usize = 256;
 
+fn build_host_chains(rt: &Runtime, n: &Node) -> Vec<std::sync::Arc<InputChain>> {
+    // one mip chain per distinct (image, format): inputs that are the same image (one node
+    // connected several times, or identical uniform expansions) share it; its level 0 is the
+    // image itself (8192² inputs: 1 GiB each not copied)
+    let mut built: Vec<(std::sync::Arc<Image>, u32, std::sync::Arc<InputChain>)> = vec![];
+    n.inputs
+        .iter()
+        .map(|&k| {
+            let fmt = rt.p.nodes[k].format();
+            let Some(img) = rt.images[k].clone() else {
+                return std::sync::Arc::new(InputChain::Host(crate::image::mips_shared(std::sync::Arc::new(Image::new(1, 1, false, [0.0; 4])), fmt)));
+            };
+            if let Some((_, _, chain)) = built.iter().find(|(s, f, _)| std::sync::Arc::ptr_eq(s, &img) && *f == fmt) {
+                return chain.clone();
+            }
+            let chain = std::sync::Arc::new(InputChain::Host(crate::image::mips_shared(img.clone(), fmt)));
+            built.push((img, fmt, chain.clone()));
+            chain
+        })
+        .collect()
+}
+
 fn gpu_plan(ctx: &Ctx, draws: &[DrawRec]) -> Result<GpuPlan, String> {
     if draws.len() >= GPU_DRAW_LIMIT { return Err("draw collection budget".into()); }
     let all_len = draws.len();
@@ -1880,7 +2085,7 @@ fn gpu_plan(ctx: &Ctx, draws: &[DrawRec]) -> Result<GpuPlan, String> {
     if all_len > TOTAL_TABLES / 12 {
         return Err("streamed tile table budget".into());
     }
-    fn collect(ctx: &Ctx, draws: &[DrawRec], all_len: usize, tables: &mut Vec<Image>, total: &mut usize, done: &mut usize) -> Result<(), String> {
+    fn collect(ctx: &Ctx, draws: &[DrawRec], all_len: usize, tables: &mut Vec<GpuTable>, total: &mut usize, done: &mut usize) -> Result<(), String> {
         if draws.len() > 400_000 {
             let mid = draws.len() / 2;
             collect(ctx, &draws[..mid], all_len, tables, total, done)?;
@@ -1889,7 +2094,7 @@ fn gpu_plan(ctx: &Ctx, draws: &[DrawRec]) -> Result<GpuPlan, String> {
         match gpu_plan_chunk(ctx, draws) {
             Ok(table) => {
                 *done += draws.len();
-                *total += table.px.len();
+                *total += table.records.px.len();
                 if *total > TOTAL_TABLES || tables.len() >= MAX_CHUNKS { return Err("streamed tile table budget".into()); }
                 tables.push(table);
                 if *done > 0 {
@@ -1911,7 +2116,7 @@ fn gpu_plan(ctx: &Ctx, draws: &[DrawRec]) -> Result<GpuPlan, String> {
     let mut tables = vec![];
     collect(ctx, draws, all_len, &mut tables, &mut 0, &mut 0)?;
     // the background is moved in by the caller (ctx.out, not copied)
-    Ok(GpuPlan {gaussian:false,background:Image::new(0,0,false,[0.0;4]),tables,tiles_x:ctx.out.w.div_ceil(16) as u32,
+    Ok(GpuPlan {gaussian:false,background:GpuBackground::Uniform([0.0;4]),tables,tiles_x:ctx.target_size.0.div_ceil(16) as u32,
         roi:ctx.roi.map(|(r,_)|[r[0],r[2],r[1]-r[0],r[3]-r[2]])})
 }
 
@@ -1920,21 +2125,22 @@ const ROI_LIMIT: f32 = 4096.0;
 
 /// Exact CPU f64 coverage as rectangles plus rotated row intervals. Pixel sampling
 /// and ordered blending run on the GPU. Each packed table is below a storage binding.
-fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<Image, String> {
-    if ctx.out.px.iter().flatten().any(|x| !x.is_finite()) { return Err("non-finite background".into()); }
+fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<GpuTable, String> {
     if let Some((r,t))=ctx.roi {
         if r.iter().chain(t.iter()).any(|x| !x.is_finite() || x.abs()>ROI_LIMIT)
             || r[1]-r[0]<1.0/65536.0 || r[3]-r[2]<1.0/65536.0 {
             return Err("non-finite, reversed, degenerate or excessive ROI".into());
         }
     }
-    let (w,h)=(ctx.out.w,ctx.out.h);
+    let (w,h)=ctx.target_size;
     let (tx,ty)=(w.div_ceil(16),h.div_ceil(16));
     let mut bins=vec![Vec::<u32>::new();tx*ty];
     let mut table=vec![[0.0;4];tx*ty];
     let mut references=0usize;
-    // pattern-image texels in this table (their own budget, CHUNK_IMAGES)
+    // pattern-image texels in this table (their own budget, CHUNK_IMAGES, on the host path)
     let mut image_texels=0usize;
+    let mut patterns=Vec::<PatternRef>::new();
+    let mut deferred_descs=Vec::<usize>::new();
     let words=|v:[u32;4]| v.map(f32::from_bits);
     // one copy per distinct image: inputs that share a mip chain (one node connected several
     // times, identical uniform expansions) share their texels
@@ -1950,6 +2156,7 @@ fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<Image, String> {
             return Err("non-finite or excessive opacity/supplement/weight".into());
         }
         let mut image_desc=[0u32;4];
+        let mut defer_desc=false;
         if src==2 {
             let index=(kind as usize).min(ctx.inputs.len()-1);
             let chain=&ctx.inputs[index];
@@ -1957,10 +2164,10 @@ fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<Image, String> {
             // Same f32 LOD calculation as draw_inner; mip construction and VM samplers
             // are shared with the CPU path. Experimental LOD modes are rejected by ops.
             let level=if filter==0 {
-                let img=&chain[0];
+                let (iw,ih)=chain.level_size(0);
                 let scale=ctx.roi.map_or(1.0,|(r,_)|(r[1]-r[0]).abs().max((r[3]-r[2]).abs()));
-                let tx=img.w as f32/(sz[0].abs()/scale*w as f32);
-                let ty=img.h as f32/(sz[1].abs()/scale*h as f32);
+                let tx=iw as f32/(sz[0].abs()/scale*w as f32);
+                let ty=ih as f32/(sz[1].abs()/scale*h as f32);
                 let a=-rot*std::f32::consts::TAU;
                 let (c,s)=(a.cos().abs(),a.sin().abs());
                 let cols=hw_len(c*tx,s*ty).max(hw_len(s*tx,c*ty));
@@ -1969,20 +2176,38 @@ fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<Image, String> {
                 let texels=cols+row_blend(c.min(s).atan2(c.max(s)))*(rows-cols);
                 (texels.log2().round().max(0.0) as usize).min(chain.len()-1)
             } else {0};
-            let img=&chain[level];
-            let key=(std::sync::Arc::as_ptr(chain) as usize,level);
-            let offset=if let Some(&offset)=packed.get(&key) {offset} else {
-                if image_texels+img.px.len()>CHUNK_IMAGES {return Err("image packing budget".into());}
-                if img.px.iter().flatten().any(|x|!x.is_finite() || x.abs()>65536.0) {
-                    return Err("non-finite or excessive image texel".into());
+            let (lw,lh)=chain.level_size(level);
+            let color=chain.color();
+            let fmt=ctx.input_formats[index];
+            let offset=match chain.as_ref() {
+                InputChain::Host(levels)=>{
+                    let img=&levels[level];
+                    let key=(std::sync::Arc::as_ptr(chain) as usize,level);
+                    if let Some(&offset)=packed.get(&key) {offset} else {
+                        if image_texels+img.px.len()>CHUNK_IMAGES {return Err("image packing budget".into());}
+                        if img.px.iter().flatten().any(|x|!x.is_finite() || x.abs()>65536.0) {
+                            return Err("non-finite or excessive image texel".into());
+                        }
+                        let offset=table.len() as u32;
+                        table.extend(img.px.iter().map(|p|if img.color {*p} else {Image::gray(p[0])}));
+                        image_texels+=img.px.len();
+                        packed.insert(key,offset);
+                        offset
+                    }
                 }
-                let offset=table.len() as u32;
-                table.extend(img.px.iter().map(|p|if img.color {*p} else {Image::gray(p[0])}));
-                image_texels+=img.px.len();
-                packed.insert(key,offset);
-                offset
+                #[cfg(feature = "gpu")]
+                InputChain::Device { node, key: chain_key, .. }=>{
+                    defer_desc=true;
+                    let key=(*chain_key,level);
+                    if let Some(&pat_idx)=packed.get(&key) {pat_idx} else {
+                        let pat_idx=patterns.len() as u32;
+                        packed.insert(key,pat_idx);
+                        patterns.push(PatternRef { node: *node, format: fmt, color, level, w: lw as u32, h: lh as u32 });
+                        pat_idx
+                    }
+                }
             };
-            image_desc=[offset,img.w as u32,img.h as u32,ctx.input_formats[index]|((img.color as u32)<<4)|(filter<<8)];
+            image_desc=[offset,lw as u32,lh as u32,fmt|((color as u32)<<4)|(filter<<8)];
         }
         let cov=Cover::new(rot,sz);
         let (sample_ca,sample_sa)=sample_rotation(rot,src==2 && (image_flags>>2)&3==2);
@@ -1995,6 +2220,9 @@ fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<Image, String> {
                 [op[0],op.get(1).copied().unwrap_or(0.0),op.get(2).copied().unwrap_or(0.0),op.get(3).copied().unwrap_or(1.0)],
                 [weight,suppl,sample_sa,sample_ca],
                 words([0,0,0,0]),words(image_desc)]);
+            if defer_desc {
+                deferred_descs.push(offset as usize+6);
+            }
             if rot != 0.0 {
                 // WGSL has no f64. Keep the exact CPU coverage predicates on the host,
                 // intersecting their monotonic x intervals once per row. Sampling and
@@ -2109,5 +2337,5 @@ fn gpu_plan_chunk(ctx: &Ctx, draws: &[DrawRec]) -> Result<Image, String> {
         table[k]=words([table.len() as u32,bin.len() as u32,0,0]);
         table.extend(bin.into_iter().map(|i|words([i,0,0,0])));
     }
-    Ok(Image {w:table.len(),h:1,color:true,px:table})
+    Ok(GpuTable {records:Image {w:table.len(),h:1,color:true,px:table},patterns,patch_descs:deferred_descs})
 }

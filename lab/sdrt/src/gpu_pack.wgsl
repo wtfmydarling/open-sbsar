@@ -32,7 +32,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) n
             for (var j = 0u; j < 4u; j += 1u) {
                 if i * 4u + j < pc.count { word |= code(gray(full[i * 4u + j]), 8u) << (8u * j); }
             }
-            packed[i] = word;
+            packed[pc.offset + i] = word;
         }
         case 2u: {
             if i * 2u >= pc.count { return; }
@@ -40,22 +40,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) n
             for (var j = 0u; j < 2u; j += 1u) {
                 if i * 2u + j < pc.count { word |= code(gray(full[i * 2u + j]), 16u) << (16u * j); }
             }
-            packed[i] = word;
+            packed[pc.offset + i] = word;
         }
         case 3u: {
             if i >= pc.count { return; }
-            packed[i] = bitcast<u32>(gray(full[i]));
+            packed[pc.offset + i] = bitcast<u32>(gray(full[i]));
         }
         case 4u: {
             if i >= pc.count { return; }
             let p = full[i];
-            packed[i] = code(p.x, 8u) | (code(p.y, 8u) << 8u) | (code(p.z, 8u) << 16u) | (code(p.w, 8u) << 24u);
+            packed[pc.offset + i] = code(p.x, 8u) | (code(p.y, 8u) << 8u) | (code(p.z, 8u) << 16u) | (code(p.w, 8u) << 24u);
         }
         default: {
             if i >= pc.count { return; }
             let p = full[i];
-            packed[i * 2u] = code(p.x, 16u) | (code(p.y, 16u) << 16u);
-            packed[i * 2u + 1u] = code(p.z, 16u) | (code(p.w, 16u) << 16u);
+            packed[pc.offset + i * 2u] = code(p.x, 16u) | (code(p.y, 16u) << 16u);
+            packed[pc.offset + i * 2u + 1u] = code(p.z, 16u) | (code(p.w, 16u) << 16u);
         }
     }
 }

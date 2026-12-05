@@ -80,7 +80,10 @@ Device memory:
   (a warning at the end of the render). `SDRT_GPU_PACK=0` turns packing off,
   `SDRT_GPU_PACK_CHECK=1` reads the flag after every packing and stops at the node.
 - Released buffers are submitted and freed once 256 MiB of them are pending; uploads are written
-  in 64 MiB pieces (no full-size staging copy); a uniform FX-Map background is one pixel.
+  in 64 MiB pieces (no full-size staging copy); a uniform FX-Map background is one pixel. FX-Map
+  pattern inputs whose pixels are not sampled by tree functions stay on the GPU: level 0 binds the
+  resident (packed) buffer directly, and needed deeper mip levels are computed on the GPU
+  (`gpu_fxmip.wgsl`, bit-for-bit with `image::mip_level`) and packed into compact mip buffers.
 - Budget: the Vulkan memory budget (VK_EXT_memory_budget, queried live) less 768 MiB, or
   `SDRT_GPU_BUDGET=MiB`. Over budget, the resident image read again last is copied to host
   memory (spill) and uploaded unchanged when read.

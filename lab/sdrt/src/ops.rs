@@ -1142,7 +1142,7 @@ impl<'p> Runtime<'p> {
 
     /// Width, height and colour flag of node k's image, resident on the GPU or on the CPU.
     #[cfg(feature = "gpu")]
-    fn gpu_image_info(&self, k: usize) -> Option<(usize, usize, bool)> {
+    pub(crate) fn gpu_image_info(&self, k: usize) -> Option<(usize, usize, bool)> {
         if k >= self.p.nodes.len() {
             return None;
         }
@@ -2032,52 +2032,177 @@ impl<'p> Runtime<'p> {
         }) { return fallback("FX-Map experiment switch"); }
         let (w,h)=n.size();
         if !self.gpu.as_ref().unwrap().fits(w,h) { return fallback("output exceeds GPU binding"); }
-        for &k in &n.inputs { self.materialize(k); }
-        for (_,slot) in &n.params { if let Slot::Input(k)=slot { self.materialize(*k); } }
-        let vars=self.node_vars.clone();
-        self.cur_size=[w as f32,h as f32];
-        let seed=self.seed(n);
-        let plan=match crate::fxmap::prepare_gpu(self,n,seed) {
-            Ok(p)=>p,
-            Err(why)=> {self.node_vars=vars; return fallback(&why);}
+        let quantized_bg = n.format() == 0 && crate::env_once!("SDRT_FX8_QUANT").as_deref() != Ok("0");
+        let mut bg_node = None;
+        for (name, slot) in &n.params {
+            if let Slot::Input(k) = slot {
+                let k = *k;
+                let can_bind = *name == "background" && k < self.p.nodes.len() && {
+                    let g = self.gpu.as_ref().unwrap();
+                    g.size(k) == Some((w, h))
+                        && g.color(k) == Some(n.color)
+                        && self.p.nodes[k].format() <= 1
+                        && (!quantized_bg || self.p.nodes[k].format() == 0)
+                };
+                if can_bind {
+                    bg_node = Some(k);
+                } else {
+                    self.materialize(k);
+                }
+            }
+        }
+        let mut host_reason: Option<&'static str> = None;
+        if !n.inputs.is_empty() {
+            if crate::envc::var("SDRT_MIPROUND").is_ok() {
+                host_reason = Some("SDRT_MIPROUND");
+            } else if n.inputs.iter().any(|&k| {
+                self.gpu_image_info(k).is_none_or(|(iw, ih, _)| !self.gpu.as_ref().unwrap().fits(iw, ih))
+            }) {
+                host_reason = Some("input missing or exceeds GPU binding");
+            }
+        }
+        let vars_before = self.node_vars.clone();
+        let trace_before = self.trace.len();
+        let fx_trace_before = self.fx_trace.lock().unwrap_or_else(|e| e.into_inner()).len();
+        self.cur_size = [w as f32, h as f32];
+        let seed = self.seed(n);
+        let vars_after_seed = self.node_vars.clone();
+        let trace_after_seed = self.trace.len();
+        let fx_trace_after_seed = self.fx_trace.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let restore = |rt: &mut Self, vars: Vec<(u16, Value)>, tr: usize, fxtr: usize| {
+            rt.node_vars = vars;
+            rt.trace.truncate(tr);
+            rt.fx_trace.lock().unwrap_or_else(|e| e.into_inner()).truncate(fxtr);
         };
-        // a table with a large pattern image can pass one storage binding: CPU, before uploads
-        if plan.tables.iter().any(|t| !self.gpu.as_ref().unwrap().fits(t.w.max(1), 1)) {
-            self.node_vars=vars;
+        let mut used_device_mips = false;
+        let mut plan = if !n.inputs.is_empty() && host_reason.is_none() {
+            match crate::fxmap::prepare_gpu(self, n, seed, true, bg_node) {
+                Ok(p) => {
+                    used_device_mips = true;
+                    p
+                }
+                Err(why) if why == crate::fxmap::SAMPLED_INPUT => {
+                    restore(self, vars_after_seed, trace_after_seed, fx_trace_after_seed);
+                    host_reason = Some(crate::fxmap::SAMPLED_INPUT);
+                    for &k in &n.inputs { self.materialize(k); }
+                    match crate::fxmap::prepare_gpu(self, n, seed, false, bg_node) {
+                        Ok(p) => p,
+                        Err(why) => {
+                            restore(self, vars_before, trace_before, fx_trace_before);
+                            return fallback(&why);
+                        }
+                    }
+                }
+                Err(why) => {
+                    restore(self, vars_before, trace_before, fx_trace_before);
+                    return fallback(&why);
+                }
+            }
+        } else {
+            for &k in &n.inputs { self.materialize(k); }
+            match crate::fxmap::prepare_gpu(self, n, seed, false, bg_node) {
+                Ok(p) => p,
+                Err(why) => {
+                    restore(self, vars_before, trace_before, fx_trace_before);
+                    return fallback(&why);
+                }
+            }
+        };
+        // a table with a large pattern image (host-mips) or huge tile list can pass one storage binding: CPU, before uploads
+        if plan.tables.iter().any(|t| !self.gpu.as_ref().unwrap().fits(t.records.w.max(1), 1)) {
+            restore(self, vars_before, trace_before, fx_trace_before);
             return fallback("FX-Map table exceeds one GPU storage binding");
         }
-        let g=self.gpu.as_mut().unwrap();
-        g.inputs_read();
-        // Two temporary uploads share the existing image-buffer mechanism. The background
-        // retains the CPU's resize and initial quantization semantics.
-        const BG:usize=usize::MAX-1;
-        g.release(BG); g.release(GPU_TABLE);
-        // a uniform background (a fill colour) is one pixel the kernel reads for every pixel
-        let bg=&plan.background;
-        let uniform=bg.px.iter().all(|p| p.map(f32::to_bits)==bg.px[0].map(f32::to_bits));
-        if uniform {
-            g.upload(BG,&Image{w:1,h:1,color:bg.color,px:vec![bg.px[0]]}).expect("FX-Map background upload failed");
-        } else {
-            g.upload(BG,bg).expect("FX-Map background upload failed");
+        for t in &plan.tables {
+            for p in &t.patterns {
+                if self.gpu.as_ref().unwrap().size(p.node).is_none() {
+                    let im = self.images[p.node].as_ref().expect("FX-Map CPU input computed").clone();
+                    self.gpu.as_mut().unwrap().upload(p.node, &im).expect("FX-Map input upload failed");
+                }
+            }
         }
-        let chunks=plan.tables.len();
-        for (i,table) in plan.tables.iter().enumerate() {
+        let g = self.gpu.as_mut().unwrap();
+        let fx_patterns = match g.prepare_fxmap_patterns(&mut plan.tables) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                restore(self, vars_before, trace_before, fx_trace_before);
+                return fallback("non-finite or excessive image texel");
+            }
+            Err(why) => {
+                restore(self, vars_before, trace_before, fx_trace_before);
+                return fallback(&why);
+            }
+        };
+        g.inputs_read();
+        const BG: usize = usize::MAX - 1;
+        const FX_ACC: usize = usize::MAX - 2;
+        g.release(BG);
+        g.release(GPU_TABLE);
+        g.release(FX_ACC);
+        let _ = g.pin_fxmap_remaining(bg_node, &fx_patterns, 0);
+        let (bg_src, uniform) = match &plan.background {
+            crate::fxmap::GpuBackground::Uniform(px) => {
+                g.upload(BG, &Image { w: 1, h: 1, color: n.color, px: vec![*px] }).expect("FX-Map background upload failed");
+                (Src::Node(BG), true)
+            }
+            crate::fxmap::GpuBackground::Node(bk) => (Src::Node(*bk), false),
+            crate::fxmap::GpuBackground::Image(bg) => {
+                let u = bg.px.iter().all(|p| p.map(f32::to_bits) == bg.px[0].map(f32::to_bits));
+                if u {
+                    g.upload(BG, &Image { w: 1, h: 1, color: bg.color, px: vec![bg.px[0]] }).expect("FX-Map background upload failed");
+                } else {
+                    g.upload(BG, bg).expect("FX-Map background upload failed");
+                }
+                (Src::Node(BG), u)
+            }
+        };
+        let chunks = plan.tables.len();
+        for (i, table) in plan.tables.iter().enumerate() {
             g.release(GPU_TABLE);
-            g.upload(GPU_TABLE,table).expect("FX-Map table upload failed");
-            let mut config=[0u32;40]; config[12]=plan.tiles_x; config[13]=n.format(); config[14]=u32::from(i==0 && uniform);
-            if let Some(roi)=plan.roi {config[0]=1;for (j,v) in roi.iter().enumerate() {config[20+j]=v.to_bits();}}
+            g.pin_fxmap_remaining(bg_node.filter(|_| i == 0), &fx_patterns, i).expect("FX-Map input pin failed");
+            g.upload(GPU_TABLE, &table.records).expect("FX-Map table upload failed");
+            let mut config = [0u32; 40];
+            config[12] = plan.tiles_x;
+            config[13] = n.format();
+            config[14] = u32::from(i == 0 && uniform);
+            if let Some(roi) = plan.roi {
+                config[0] = 1;
+                for (j, v) in roi.iter().enumerate() {
+                    config[20 + j] = v.to_bits();
+                }
+            }
             // Per-layer UNORM8 still uses the original format. Every intermediate
             // result is stored as f32; half truncation/final quantization run once.
-            let pass=Pass {config,w,h,color:n.color,format:if i+1==chunks {n.format()} else {3},
-                a:Src::Node(if i==0 {BG} else {n.index}),b:Src::Node(GPU_TABLE)};
-            let kernel=if plan.gaussian {("fxmap gaussian",crate::fxmap::gaussian_source())}
-                else {("fxmap",concat!(include_str!("gpu_color_common.wgsl"),include_str!("gpu_fxmap.wgsl")))};
-            if i+1<chunks {g.keep_unpacked();}
-            g.dispatch_passes(n.index,kernel,&[pass]).expect("Vulkan FX-Map dispatch failed");
+            let dst_id = if i + 1 == chunks { n.index } else { FX_ACC };
+            let pass = Pass {
+                config,
+                w,
+                h,
+                color: n.color,
+                format: if i + 1 == chunks { n.format() } else { 3 },
+                a: if i == 0 { bg_src } else { Src::Node(FX_ACC) },
+                b: Src::Node(GPU_TABLE),
+            };
+            if i + 1 < chunks {
+                g.keep_unpacked();
+            }
+            g.dispatch_fxmap(dst_id, plan.gaussian, &pass, &fx_patterns, i).expect("Vulkan FX-Map dispatch failed");
         }
-        g.release(BG); g.release(GPU_TABLE);
-        self.images[n.index]=None;
-        if log {eprintln!("GPU fxmap node {}: shader ordered-tiles chunks={chunks}",n.index);}
+        g.release_fxmap_patterns(fx_patterns);
+        g.release(BG);
+        g.release(GPU_TABLE);
+        g.release(FX_ACC);
+        self.images[n.index] = None;
+        if log {
+            let mode = if n.inputs.is_empty() {
+                String::new()
+            } else if used_device_mips {
+                " gpu-mips".into()
+            } else {
+                format!(" host-mips ({})", host_reason.unwrap_or("host"))
+            };
+            eprintln!("GPU fxmap node {}: shader ordered-tiles chunks={chunks}{mode}", n.index);
+        }
         true
     }
 

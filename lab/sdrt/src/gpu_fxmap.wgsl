@@ -110,7 +110,7 @@ fn fx_fetch(d:vec4<u32>,x:i32,y:i32)->vec4<f32> {
 }
 fn fx_sample(d:vec4<u32>,lx:f32,ly:f32)->vec4<f32> {
     let u=(lx+1.0)*0.5; let v=(ly+1.0)*0.5;
-    if (d.w>>8u)==2u {return fx_fetch(d,i32(floor(u*f32(d.y))),i32(floor(v*f32(d.z))));}
+    if ((d.w>>8u)&15u)==2u {return fx_fetch(d,i32(floor(u*f32(d.y))),i32(floor(v*f32(d.z))));}
     let x=barrier(u*f32(d.y))-0.5; let y=barrier(v*f32(d.z))-0.5;
     let x0=floor(x); let y0=floor(y);
     let fx=rs_round((x-x0)*256.0)/256.0; let fy=rs_round((y-y0)*256.0)/256.0;

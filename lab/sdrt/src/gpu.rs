@@ -152,6 +152,58 @@ fn separate_inputs_source(source: &str, m: usize) -> Result<String, String> {
     Ok(s)
 }
 
+/// The FX-Map kernel's default table-backed texel read (`gpu_fxmap.wgsl`).
+const FX_FETCH: &str = "fn fx_fetch(d:vec4<u32>,x:i32,y:i32)->vec4<f32> {\n    if x<0 || y<0 || x>=i32(d.y) || y>=i32(d.z) {return vec4<f32>(0.0);}\n    return bitcast<vec4<f32>>(input_b[d.x+u32(y)*d.y+u32(x)]);\n}";
+
+/// An FX-Map shader reading pattern images from `m` bound buffers (`bindings 4..4+m`: resident
+/// level-0 inputs and packed GPU mip buffers), addressed per image descriptor (`d.x` = vec4 base,
+/// `(d.w >> 12) & 15` = packing kind, `d.w >> 16` = 1-based buffer index, 0 = `input_b`).
+fn fxmap_buffers_source(source: &str, m: usize) -> Result<String, String> {
+    if !source.contains(FX_FETCH) {
+        return Err("FX-Map shader without fx_fetch".into());
+    }
+    let mut repl = String::new();
+    for j in 0..m {
+        repl += &format!("@group(0) @binding({}) var<storage, read> fx_buf_{j}: array<vec4<u32>>;\n", 4 + j);
+    }
+    repl += "fn fx_fetch(d:vec4<u32>,x:i32,y:i32)->vec4<f32> {\n\
+        \x20   if x<0 || y<0 || x>=i32(d.y) || y>=i32(d.z) {return vec4<f32>(0.0);}\n\
+        \x20   let k=u32(y)*d.y+u32(x);\n\
+        \x20   let kind=(d.w>>12u)&15u;\n\
+        \x20   let idx=d.x+unpack_word_index(kind,k);\n\
+        \x20   var v=vec4<u32>(0u);\n\
+        \x20   switch d.w>>16u {\n\
+        \x20       case 0u: {v=input_b[idx];}\n";
+    for j in 0..m {
+        repl += &format!("        case {}u: {{v=fx_buf_{j}[idx];}}\n", j + 1);
+    }
+    repl += "        default: {return vec4<f32>(0.0);}\n\
+        \x20   }\n\
+        \x20   if kind==0u {\n\
+        \x20       let p=bitcast<vec4<f32>>(v);\n\
+        \x20       if (d.w&16u)==0u {return vec4<f32>(p.x,p.x,p.x,1.0);}\n\
+        \x20       return p;\n\
+        \x20   }\n\
+        \x20   return unpack_pixel(kind,k,v);\n\
+        }";
+    Ok(source.replacen(FX_FETCH, &repl, 1))
+}
+
+/// One extra read-only buffer bound at `@binding(4 + j)` for an FX-Map chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FxExtraBuf {
+    /// A resident graph image (`level == 0`, read in place without copying).
+    Node(usize),
+    /// One of `FxMapPatterns::mip_buffers` holding packed GPU-computed mip levels.
+    Mip(usize),
+}
+
+/// GPU pattern buffers prepared once for an FX-Map node across all of its chunks.
+pub struct FxMapPatterns {
+    mip_buffers: Vec<Arc<wgpu::Buffer>>,
+    pub chunk_extras: Vec<Vec<FxExtraBuf>>,
+}
+
 /// (usage, budget) of the device-local heaps of a Vulkan device, from VK_EXT_memory_budget.
 fn vulkan_memory(device: &wgpu::Device) -> Option<(u64, u64)> {
     use ash::vk;
@@ -222,6 +274,10 @@ pub struct Gpu {
     pack_pipeline: Option<Arc<wgpu::ComputePipeline>>,
     /// set by gpu_pack.wgsl when a pixel would not expand to the same bits
     pack_flag: Arc<wgpu::Buffer>,
+    /// FX-Map GPU mip / range-check kernel, its flag, and multi-buffer FX-Map pipelines
+    fxmip_pipeline: Option<Arc<wgpu::ComputePipeline>>,
+    fxmip_flag: Arc<wgpu::Buffer>,
+    fxmap_pipelines: HashMap<(bool, usize), Arc<wgpu::ComputePipeline>>,
     /// SDRT_GPU_PACK_CHECK=1: read the flag after every packing (stops at the node)
     pack_check: bool,
     pub packs: usize,
@@ -457,6 +513,11 @@ impl Gpu {
             contents: &[0u8; 16],
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         });
+        let fxmip_flag = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fxmap mip range flag"),
+            contents: &[0u8; 16],
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        });
         Ok(Self {
             device,
             queue,
@@ -491,6 +552,9 @@ impl Gpu {
             pack_on: std::env::var("SDRT_GPU_PACK").as_deref() != Ok("0"),
             pack_pipeline: None,
             pack_flag: Arc::new(device_flag),
+            fxmip_pipeline: None,
+            fxmip_flag: Arc::new(fxmip_flag),
+            fxmap_pipelines: HashMap::new(),
             pack_check: std::env::var("SDRT_GPU_PACK_CHECK").as_deref() == Ok("1"),
             packs: 0,
             unpacks: 0,
@@ -1359,7 +1423,7 @@ impl Gpu {
         self.pinned.push(id);
         let dst = self.get_buffer(packed_bytes(kind, count), "packed image");
         self.pinned.retain(|&p| p != id);
-        self.record_pack(kind, count, &full, &dst);
+        self.record_pack(kind, count, 0, &full, &dst);
         self.pending_buffers.push(full);
         let r = self.images.get_mut(&id).unwrap();
         r.buffer = Some(dst);
@@ -1370,8 +1434,9 @@ impl Gpu {
         }
     }
 
-    /// Record a packing (gpu_pack.wgsl, `src` RGBA f32 into `dst`) of `count` pixels.
-    fn record_pack(&mut self, kind: u32, count: usize, src: &wgpu::Buffer, dst: &wgpu::Buffer) {
+    /// Record a packing (gpu_pack.wgsl, `src` RGBA f32 into `dst` starting at u32 `word_offset`)
+    /// of `count` pixels.
+    fn record_pack(&mut self, kind: u32, count: usize, word_offset: u32, src: &wgpu::Buffer, dst: &wgpu::Buffer) {
         if self.pack_pipeline.is_none() {
             let prelude = include_str!("gpu_prelude.wgsl");
             let unorm = &prelude[prelude.find("fn unorm_float").unwrap()..prelude.find("fn quantize").unwrap()];
@@ -1391,7 +1456,7 @@ impl Gpu {
         let pipeline = self.pack_pipeline.clone().unwrap();
         let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("packing params"),
-            contents: bytemuck::cast_slice(&[kind, count as u32, 0, 0]),
+            contents: bytemuck::cast_slice(&[kind, count as u32, word_offset, 0]),
             usage: wgpu::BufferUsages::STORAGE,
         });
         let flag = self.pack_flag.clone();
@@ -1422,6 +1487,577 @@ impl Gpu {
     pub fn pack_errors(&mut self) -> u32 {
         let flag = self.pack_flag.clone();
         self.read_raw(&flag, 16).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn ensure_fxmip_pipeline(&mut self) -> Result<Arc<wgpu::ComputePipeline>, String> {
+        if let Some(p) = &self.fxmip_pipeline {
+            return Ok(p.clone());
+        }
+        let prelude = include_str!("gpu_prelude.wgsl");
+        let cfg = &prelude[..prelude.find("@group(0) @binding(1)").unwrap()];
+        let helpers = &prelude[prelude.find("fn unorm_float").unwrap()..prelude.find("fn unorm16_float4").unwrap()];
+        let bindings = "@group(0) @binding(1) var<storage, read> src_words: array<u32>;\n\
+            @group(0) @binding(2) var<storage, read_write> err_flag: array<atomic<u32>>;\n\
+            @group(0) @binding(3) var<storage, read_write> output: array<vec4<f32>>;\n";
+        let source = format!("{cfg}{bindings}{helpers}\n{}", include_str!("gpu_fxmip.wgsl"));
+        let entries: Vec<_> = (0..4)
+            .map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: binding < 2 },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            })
+            .collect();
+        let error_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let bind_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("fxmip bindings"), entries: &entries });
+        let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fxmip layout"),
+            bind_group_layouts: &[Some(&bind_layout)],
+            immediate_size: 0,
+        });
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fxmip"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let pipeline = Arc::new(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fxmip"),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        }));
+        if let Some(e) = pollster::block_on(error_scope.pop()) {
+            return Err(format!("fxmip kernel: {e}"));
+        }
+        self.fxmip_pipeline = Some(pipeline.clone());
+        Ok(pipeline)
+    }
+
+    fn record_fxmip(&mut self, pipeline: &wgpu::ComputePipeline, config: &[u32; 40], src: &wgpu::Buffer, dst: &wgpu::Buffer) {
+        let mut words = [0u32; 44];
+        words[..40].copy_from_slice(config);
+        let (params, params_reusable) = self.get_params_buffer(&words);
+        let flag = self.fxmip_flag.clone();
+        let entries = [
+            wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: src.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: flag.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: dst.as_entire_binding() },
+        ];
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("fxmip"), layout: &pipeline.get_bind_group_layout(0), entries: &entries });
+        let w = config[2];
+        let h = config[1] / w;
+        {
+            let encoder = self.ensure_encoder();
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("fxmip"), timestamp_writes: None });
+            cpass.set_pipeline(pipeline);
+            cpass.set_bind_group(0, &bind, &[]);
+            cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        if params_reusable {
+            self.params_pending.push(params);
+        }
+        self.dispatched += 1;
+        self.pending_dispatches += 1;
+    }
+
+    fn ensure_separate_layout(&mut self, extra: usize) {
+        if !self.separate_layouts.contains_key(&extra) {
+            let entries: Vec<_> = (0..4 + extra as u32)
+                .map(|binding| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: binding != 3 },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                })
+                .collect();
+            let bind_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("PP separate inputs"), entries: &entries });
+            let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("PP separate inputs"), bind_group_layouts: &[Some(&bind_layout)], immediate_size: 0 });
+            self.separate_layouts.insert(extra, layout);
+        }
+    }
+
+    /// Compute all needed GPU mip levels (`level >= 1`) across `tables` into compact packed GPU
+    /// buffers, bind resident `level == 0` buffers directly in place, and patch each chunk's image
+    /// descriptors with `(base_vec4, kind, buf_idx)`. Returns `Ok(None)` when a float (`format >= 2`)
+    /// texel is non-finite or exceeds `65536.0` (matching `gpu_plan_chunk`'s CPU fallback check).
+    pub fn prepare_fxmap_patterns(&mut self, tables: &mut [crate::fxmap::GpuTable]) -> Result<Option<FxMapPatterns>, String> {
+        if tables.iter().all(|t| t.patterns.is_empty()) {
+            return Ok(Some(FxMapPatterns { mip_buffers: Vec::new(), chunk_extras: vec![Vec::new(); tables.len()] }));
+        }
+        let limits = self.device.limits();
+        let max_binding = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let max_extra = (limits.max_storage_buffers_per_shader_stage.min(limits.max_bindings_per_bind_group) as usize).saturating_sub(4);
+        if max_extra == 0 {
+            return Err("FX-Map patterns exceed storage buffers per shader stage".into());
+        }
+        let max_wg = limits.max_compute_workgroups_per_dimension;
+
+        let mut groups: Vec<(usize, u32, bool)> = Vec::new();
+        for p in tables.iter().flat_map(|t| &t.patterns) {
+            if !groups.contains(&(p.node, p.format, p.color)) {
+                let r = self.images.get(&p.node).ok_or_else(|| format!("node {} is not resident", p.node))?;
+                if (r.w as u32).div_ceil(8) > max_wg || (r.h as u32).div_ceil(8) > max_wg {
+                    return Err(format!("FX-Map input {}x{} exceeds compute workgroup limit", r.w, r.h));
+                }
+                groups.push((p.node, p.format, p.color));
+            }
+        }
+
+        // Lay out all needed deeper mip levels (level >= 1) in compact 16-byte-aligned mip buffers.
+        let mut mip_buf_sizes: Vec<u64> = Vec::new();
+        let mut mip_loc: HashMap<(usize, u32, usize), (usize, u32, u32)> = HashMap::new();
+        let mut place_entry = |bytes: u64| -> Result<(usize, u32), String> {
+            let bytes = bytes.max(16);
+            if bytes > max_binding {
+                return Err("FX-Map mip level exceeds one GPU storage binding".into());
+            }
+            if let Some(last) = mip_buf_sizes.last_mut() {
+                if *last + bytes <= max_binding {
+                    let off = *last;
+                    *last += bytes;
+                    return Ok((mip_buf_sizes.len() - 1, (off / 16) as u32));
+                }
+            }
+            mip_buf_sizes.push(bytes);
+            Ok((mip_buf_sizes.len() - 1, 0))
+        };
+
+        for &(node_k, fmt, color) in &groups {
+            let mut lvls: Vec<(usize, u32, u32)> = Vec::new();
+            for p in tables.iter().flat_map(|t| &t.patterns) {
+                if p.node == node_k && p.format == fmt && p.level >= 1 && !lvls.iter().any(|x| x.0 == p.level) {
+                    lvls.push((p.level, p.w, p.h));
+                }
+            }
+            lvls.sort_unstable_by_key(|x| x.0);
+            for (lvl, lw, lh) in lvls {
+                let mkind = if self.pack_on { packing(color, fmt) } else { 0 };
+                let bytes = if mkind != 0 { packed_bytes(mkind, (lw * lh) as usize) } else { (lw as u64) * (lh as u64) * 16 };
+                let (mb_idx, vec4_off) = place_entry(bytes)?;
+                mip_loc.insert((node_k, fmt, lvl), (mb_idx, vec4_off, mkind));
+            }
+        }
+
+        // Check whether binding each chunk's level-0 resident inputs separately fits `max_extra`;
+        // if a restricted device has too few bindings, pack level-0 inputs into `mip_buffers` too.
+        let separate_l0_fits = tables.iter().all(|t| {
+            let mut n_l0: Vec<usize> = Vec::new();
+            let mut n_mb: Vec<usize> = Vec::new();
+            for p in &t.patterns {
+                if p.level == 0 {
+                    if !n_l0.contains(&p.node) { n_l0.push(p.node); }
+                } else if let Some(&(mb, _, _)) = mip_loc.get(&(p.node, p.format, p.level)) {
+                    if !n_mb.contains(&mb) { n_mb.push(mb); }
+                }
+            }
+            n_l0.len() + n_mb.len() <= max_extra
+        });
+        if !separate_l0_fits {
+            for &(node_k, fmt, _) in &groups {
+                if tables.iter().flat_map(|t| &t.patterns).any(|p| p.node == node_k && p.format == fmt && p.level == 0) {
+                    let r = &self.images[&node_k];
+                    let bytes = resident_bytes(r);
+                    let (mb_idx, vec4_off) = place_entry(bytes)?;
+                    mip_loc.insert((node_k, fmt, 0), (mb_idx, vec4_off, r.packed));
+                }
+            }
+            let fits_concatenated = tables.iter().all(|t| {
+                let mut n_mb: Vec<usize> = Vec::new();
+                for p in &t.patterns {
+                    let &(mb, _, _) = mip_loc.get(&(p.node, p.format, p.level)).unwrap();
+                    if !n_mb.contains(&mb) { n_mb.push(mb); }
+                }
+                n_mb.len() <= max_extra
+            });
+            if !fits_concatenated {
+                return Err("FX-Map pattern buffers exceed storage buffers per shader stage".into());
+            }
+        }
+
+        let mip_buffers: Vec<Arc<wgpu::Buffer>> = mip_buf_sizes.iter().map(|&sz| self.get_buffer(sz.max(16), "FX-Map mips")).collect();
+        let any_float = tables.iter().flat_map(|t| &t.patterns).any(|p| p.format >= 2);
+        let need_fxmip = any_float || tables.iter().flat_map(|t| &t.patterns).any(|p| p.level >= 1);
+        let pipeline = match need_fxmip {
+            true => Some(self.ensure_fxmip_pipeline().expect("FX-Map mip pipeline")),
+            false => None,
+        };
+        if any_float {
+            self.flush();
+            self.queue.write_buffer(&self.fxmip_flag, 0, &[0u8; 16]);
+        }
+
+        let (mut max_l1_bytes, mut max_l2_bytes) = (0u64, 0u64);
+        for &(node_k, fmt, _) in &groups {
+            let max_level = tables.iter().flat_map(|t| &t.patterns).filter(|p| p.node == node_k && p.format == fmt).map(|p| p.level).max().unwrap_or(0);
+            if max_level >= 1 {
+                let r = &self.images[&node_k];
+                let (w1, h1) = ((r.w / 2).max(1), (r.h / 2).max(1));
+                max_l1_bytes = max_l1_bytes.max((w1 * h1 * 16) as u64);
+                if max_level >= 2 {
+                    let (w2, h2) = ((w1 / 2).max(1), (h1 / 2).max(1));
+                    max_l2_bytes = max_l2_bytes.max((w2 * h2 * 16) as u64);
+                }
+            }
+        }
+        let ping = (max_l1_bytes > 0).then(|| self.get_buffer(max_l1_bytes, "FX-Map mip"));
+        let pong = (max_l2_bytes > 0).then(|| self.get_buffer(max_l2_bytes, "FX-Map mip"));
+
+        for &(node_k, fmt, color) in &groups {
+            let max_level = tables.iter().flat_map(|t| &t.patterns).filter(|p| p.node == node_k && p.format == fmt).map(|p| p.level).max().unwrap_or(0);
+            let has_l0 = tables.iter().flat_map(|t| &t.patterns).any(|p| p.node == node_k && p.format == fmt && p.level == 0);
+            let l0_copy = mip_loc.get(&(node_k, fmt, 0)).copied();
+            if max_level == 0 && !(has_l0 && fmt >= 2) && l0_copy.is_none() {
+                continue;
+            }
+            self.pin(&[node_k])?;
+            let (w0, h0, packed_kind, im_bytes, node_buf) = {
+                let r = self.images.get(&node_k).ok_or_else(|| format!("node {node_k} is not resident"))?;
+                let buf = r.buffer.clone().ok_or_else(|| format!("node {node_k} is not resident"))?;
+                (r.w, r.h, r.packed, resident_bytes(r), buf)
+            };
+            if let Some((mb_idx, vec4_off, _)) = l0_copy {
+                self.ensure_encoder().copy_buffer_to_buffer(&node_buf, 0, &mip_buffers[mb_idx], vec4_off as u64 * 16, im_bytes);
+                self.input_copies += 1;
+            }
+            if has_l0 && fmt >= 2 {
+                let fxmip = pipeline.as_ref().unwrap();
+                let count = w0 * h0;
+                let dummy = self.dummy.clone();
+                let mut cfg = [0u32; 40];
+                cfg[0] = 1;
+                cfg[1] = count as u32;
+                cfg[2] = w0 as u32;
+                cfg[3] = 1;
+                cfg[12..16].copy_from_slice(&[w0 as u32, h0 as u32, packed_kind, 0]);
+                cfg[16] = fmt;
+                cfg[17] = u32::from(color);
+                self.record_fxmip(fxmip, &cfg, &node_buf, &dummy);
+            }
+            if max_level >= 1 {
+                let fxmip = pipeline.as_ref().unwrap();
+                let (mut pw, mut ph, mut pkind) = (w0, h0, packed_kind);
+                for lvl in 1..=max_level {
+                    let (lw, lh) = ((pw / 2).max(1), (ph / 2).max(1));
+                    let count = lw * lh;
+                    let needed = mip_loc.get(&(node_k, fmt, lvl)).copied();
+                    let mip_buf = if lvl % 2 == 1 { ping.as_ref().unwrap() } else { pong.as_ref().unwrap() };
+                    let src_buf = if lvl == 1 { &node_buf } else if lvl % 2 == 1 { pong.as_ref().unwrap() } else { ping.as_ref().unwrap() };
+                    let mut cfg = [0u32; 40];
+                    cfg[0] = 0;
+                    cfg[1] = count as u32;
+                    cfg[2] = lw as u32;
+                    cfg[3] = u32::from(needed.is_some() && fmt >= 2);
+                    cfg[12..16].copy_from_slice(&[pw as u32, ph as u32, pkind, 0]);
+                    cfg[16] = fmt;
+                    cfg[17] = u32::from(color);
+                    self.record_fxmip(fxmip, &cfg, src_buf, mip_buf);
+                    if let Some((mb_idx, vec4_off, mkind)) = needed {
+                        if mkind != 0 {
+                            self.record_pack(mkind, count, vec4_off * 4, mip_buf, &mip_buffers[mb_idx]);
+                            self.packs += 1;
+                            if self.pack_check && self.pack_errors() != 0 {
+                                panic!("GPU packing of FX-Map mip (node {node_k} level {lvl}, layout {mkind}, {count} pixels) would change pixels");
+                            }
+                        } else {
+                            self.ensure_encoder().copy_buffer_to_buffer(mip_buf, 0, &mip_buffers[mb_idx], vec4_off as u64 * 16, count as u64 * 16);
+                        }
+                    }
+                    (pw, ph, pkind) = (lw, lh, 0);
+                }
+            }
+            self.pinned.clear();
+            self.settle();
+        }
+        if ping.is_some() || pong.is_some() {
+            self.pending_buffers.extend(ping);
+            self.pending_buffers.extend(pong);
+            self.flush();
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+
+        if any_float {
+            let flag = self.fxmip_flag.clone();
+            let bad = self.read_raw(&flag, 16).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))?;
+            if bad != 0 {
+                self.pending_buffers.extend(mip_buffers);
+                self.settle();
+                return Ok(None);
+            }
+        }
+
+        let mut chunk_extras = Vec::with_capacity(tables.len());
+        for t in tables.iter_mut() {
+            let mut extras: Vec<FxExtraBuf> = Vec::new();
+            let mut resolved: Vec<(u32, u32)> = Vec::with_capacity(t.patterns.len());
+            for pat in &t.patterns {
+                let (target, base_vec4, kind) = if let Some(&(mb_idx, vec4_off, mkind)) = mip_loc.get(&(pat.node, pat.format, pat.level)) {
+                    (FxExtraBuf::Mip(mb_idx), vec4_off, mkind)
+                } else {
+                    let r = self.images.get(&pat.node).ok_or_else(|| format!("node {} is not resident", pat.node))?;
+                    (FxExtraBuf::Node(pat.node), 0, r.packed)
+                };
+                let pos = extras.iter().position(|&e| e == target).unwrap_or_else(|| {
+                    extras.push(target);
+                    extras.len() - 1
+                });
+                let buf_idx = (pos + 1) as u32;
+                resolved.push((base_vec4, (kind << 12) | (buf_idx << 16)));
+            }
+            for &desc_idx in &t.patch_descs {
+                let pat_idx = t.records.px[desc_idx][0].to_bits() as usize;
+                let (base_vec4, hi_flags) = resolved[pat_idx];
+                t.records.px[desc_idx][0] = f32::from_bits(base_vec4);
+                t.records.px[desc_idx][3] = f32::from_bits(t.records.px[desc_idx][3].to_bits() | hi_flags);
+            }
+            chunk_extras.push(extras);
+        }
+
+        Ok(Some(FxMapPatterns { mip_buffers, chunk_extras }))
+    }
+
+    /// Pin any resident graph nodes still bound by FX-Map chunks `from_chunk..` (and `bg_node` on
+    /// chunk 0) while a chunk's tile table is uploaded, so spilling never evicts an active level-0
+    /// pattern or background input.
+    pub fn pin_fxmap_remaining(&mut self, bg_node: Option<usize>, patterns: &FxMapPatterns, from_chunk: usize) -> Result<(), String> {
+        let mut reads: Vec<usize> = bg_node.into_iter().collect();
+        for extras in &patterns.chunk_extras[from_chunk..] {
+            for &e in extras {
+                if let FxExtraBuf::Node(k) = e {
+                    if !reads.contains(&k) {
+                        reads.push(k);
+                    }
+                }
+            }
+        }
+        self.pin(&reads)
+    }
+
+    /// Release any GPU mip buffers owned by `patterns`.
+    pub fn release_fxmap_patterns(&mut self, patterns: FxMapPatterns) {
+        self.pinned.clear();
+        self.pending_buffers.extend(patterns.mip_buffers);
+        self.settle();
+    }
+
+    /// Dispatch one FX-Map chunk `chunk_idx`, binding `patterns.chunk_extras[chunk_idx]` at
+    /// `@binding(4..)` when non-empty, or delegating to the 4-binding `dispatch_passes` path.
+    pub fn dispatch_fxmap(
+        &mut self,
+        id: usize,
+        gaussian: bool,
+        pass: &Pass,
+        patterns: &FxMapPatterns,
+        chunk_idx: usize,
+    ) -> Result<(), String> {
+        let kernel = if gaussian {
+            ("fxmap gaussian", crate::fxmap::gaussian_source())
+        } else {
+            ("fxmap", concat!(include_str!("gpu_color_common.wgsl"), include_str!("gpu_fxmap.wgsl")))
+        };
+        let extras = &patterns.chunk_extras[chunk_idx];
+        if extras.is_empty() {
+            return self.dispatch_passes(id, kernel, std::slice::from_ref(pass));
+        }
+        let m = extras.len();
+        if !self.fxmap_pipelines.contains_key(&(gaussian, m)) {
+            self.ensure_separate_layout(m);
+            let full = format!("{}\n{}", include_str!("gpu_prelude.wgsl"), kernel.1);
+            let source = fxmap_buffers_source(&full, m)?;
+            let layout = &self.separate_layouts[&m];
+            let layout_key = format!("separate {m}");
+            let error_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let pipeline = create_cached_pipeline(&self.device, self.pipeline_cache.as_ref(), kernel.0, &source, layout, &layout_key);
+            if let Some(e) = pollster::block_on(error_scope.pop()) {
+                return Err(format!("{} ({m} pattern buffers): {e}", kernel.0));
+            }
+            self.fxmap_pipelines.insert((gaussian, m), Arc::new(pipeline));
+        }
+        let pipeline = self.fxmap_pipelines[&(gaussian, m)].clone();
+
+        let mut reads: Vec<usize> = [pass.a, pass.b].into_iter().filter_map(|s| if let Src::Node(k) = s { Some(k) } else { None }).collect();
+        for &e in extras {
+            if let FxExtraBuf::Node(k) = e {
+                if !reads.contains(&k) {
+                    reads.push(k);
+                }
+            }
+        }
+        self.pin(&reads)?;
+
+        let limits = self.device.limits();
+        let (w, h) = (pass.w, pass.h);
+        let count = w.checked_mul(h).ok_or("GPU image size overflow")?;
+        let bytes = (count as u64).checked_mul(16).ok_or("GPU buffer size overflow")?;
+        let groups = [(w as u32).div_ceil(8), (h as u32).div_ceil(8)];
+        if bytes == 0
+            || bytes > limits.max_storage_buffer_binding_size as u64
+            || bytes > limits.max_buffer_size
+            || groups.iter().any(|&g| g > limits.max_compute_workgroups_per_dimension)
+        {
+            return Err(format!("GPU buffer limits exceeded for {w}x{h}; no silent CPU fallback"));
+        }
+        let a = match pass.a {
+            Src::None => self.dummy.clone(),
+            Src::Node(k) => self.buffer_of(k)?,
+            Src::Pass(_) => return Err("FX-Map pass cannot read Src::Pass".into()),
+        };
+        let b = match pass.b {
+            Src::None => self.dummy.clone(),
+            Src::Node(k) => self.buffer_of(k)?,
+            Src::Pass(_) => return Err("FX-Map pass cannot read Src::Pass".into()),
+        };
+        let kind_of = |s: Src| match s {
+            Src::Node(k) => self.images.get(&k).map_or(0, |r| r.packed),
+            _ => 0,
+        };
+        let mut config = pass.config;
+        config[1] = count as u32;
+        config[2] = w as u32;
+        config[16] = pass.format;
+        config[17] = u32::from(pass.color);
+        let mut words = [0u32; 44];
+        words[..40].copy_from_slice(&config);
+        words[40] = kind_of(pass.a);
+        words[41] = kind_of(pass.b);
+        let (params, params_reusable) = self.get_params_buffer(&words);
+        let extra_bufs: Vec<Arc<wgpu::Buffer>> = extras
+            .iter()
+            .map(|&e| match e {
+                FxExtraBuf::Node(k) => self.buffer_of(k),
+                FxExtraBuf::Mip(j) => Ok(patterns.mip_buffers[j].clone()),
+            })
+            .collect::<Result<_, _>>()?;
+        let out = self.get_buffer(bytes, "pass output");
+        let layout = pipeline.get_bind_group_layout(0);
+        let all_refs: Vec<&wgpu::Buffer> = [&params, a.as_ref(), b.as_ref(), out.as_ref()]
+            .into_iter()
+            .chain(extra_bufs.iter().map(|buf| buf.as_ref()))
+            .collect();
+        let entries: Vec<_> = all_refs
+            .iter()
+            .enumerate()
+            .map(|(i, buf)| wgpu::BindGroupEntry { binding: i as u32, resource: buf.as_entire_binding() })
+            .collect();
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("fxmap inputs"), layout: &layout, entries: &entries });
+        {
+            let encoder = self.ensure_encoder();
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(kernel.0), timestamp_writes: None });
+            cpass.set_pipeline(&pipeline);
+            cpass.set_bind_group(0, &bind, &[]);
+            cpass.dispatch_workgroups(groups[0], groups[1], 1);
+        }
+        if params_reusable {
+            self.params_pending.push(params);
+        }
+        self.replace_image(id, Resident { buffer: Some(out), host: None, w, h, color: pass.color, packed: 0 });
+        self.pinned.clear();
+        self.pack(id, pass.format);
+        self.dispatched += 1;
+        self.pending_dispatches += 1;
+        self.settle();
+        Ok(())
+    }
+
+    /// Test helper: upload `im`, optionally force-pack it into its compact layout (even below
+    /// `PACK_MIN_PIXELS`), prepare its full mip chain via `prepare_fxmap_patterns`, and decode
+    /// every bound level (`0..`) back to host `Image`s to verify bit-exactness.
+    #[doc(hidden)]
+    pub fn compute_mip_chain_for_test(&mut self, im: &Image, format: u32, force_pack: bool) -> Result<Option<Vec<Image>>, String> {
+        self.reset();
+        self.upload(0, im)?;
+        if force_pack {
+            let kind = packing(im.color, format);
+            if kind != 0 {
+                let count = im.w * im.h;
+                let full = self.images[&0].buffer.clone().unwrap();
+                let dst = self.get_buffer(packed_bytes(kind, count), "test packed image");
+                self.record_pack(kind, count, 0, &full, &dst);
+                self.pending_buffers.push(full);
+                let r = self.images.get_mut(&0).unwrap();
+                r.buffer = Some(dst);
+                r.packed = kind;
+                if self.pack_errors() != 0 {
+                    return Err("force_pack input not representable in format".into());
+                }
+            }
+        }
+        let mut dims = vec![(im.w, im.h)];
+        while dims.last().unwrap().0 > 1 || dims.last().unwrap().1 > 1 {
+            let &(w, h) = dims.last().unwrap();
+            dims.push(((w / 2).max(1), (h / 2).max(1)));
+        }
+        let header_len = 5usize;
+        let mut px = vec![[f32::from_bits(0xdead_beef); 4]; header_len];
+        let mut patterns = Vec::with_capacity(dims.len());
+        let mut patch_descs = Vec::with_capacity(dims.len());
+        for (level, &(lw, lh)) in dims.iter().enumerate() {
+            patch_descs.push(px.len());
+            px.push([
+                f32::from_bits(level as u32),
+                f32::from_bits(lw as u32),
+                f32::from_bits(lh as u32),
+                f32::from_bits(format | ((im.color as u32) << 4)),
+            ]);
+            patterns.push(crate::fxmap::PatternRef { node: 0, format, color: im.color, level, w: lw as u32, h: lh as u32 });
+        }
+        let mut table = crate::fxmap::GpuTable {
+            records: Image { w: px.len(), h: 1, color: true, px },
+            patterns,
+            patch_descs,
+        };
+        let prev_pack = self.pack_on;
+        self.pack_on = force_pack;
+        let prepared = self.prepare_fxmap_patterns(std::slice::from_mut(&mut table));
+        self.pack_on = prev_pack;
+        let Some(pats) = prepared? else {
+            return Ok(None);
+        };
+        if self.pack_errors() != 0 {
+            self.release_fxmap_patterns(pats);
+            return Err("pack_flag set during FX-Map mip packing".into());
+        }
+        for p in &table.records.px[..header_len] {
+            if p.map(f32::to_bits) != [0xdead_beef; 4] {
+                self.release_fxmap_patterns(pats);
+                return Err("table header corrupted by descriptor patching".into());
+            }
+        }
+        let mut out = Vec::with_capacity(dims.len());
+        for (level, &(lw, lh)) in dims.iter().enumerate() {
+            let d = table.records.px[header_len + level].map(f32::to_bits);
+            let base_bytes = (d[0] as u64) * 16;
+            let kind = (d[3] >> 12) & 15;
+            let buf_idx = (d[3] >> 16) as usize;
+            let target = pats.chunk_extras[0][buf_idx - 1];
+            let buf = match target {
+                FxExtraBuf::Node(k) => self.buffer_of(k)?,
+                FxExtraBuf::Mip(j) => pats.mip_buffers[j].clone(),
+            };
+            let count = lw * lh;
+            let len_bytes = if kind != 0 { packed_bytes(kind, count) } else { (count * 16) as u64 };
+            let raw_full = self.read_raw(&buf, base_bytes + len_bytes)?;
+            let slice = &raw_full[base_bytes as usize..(base_bytes + len_bytes) as usize];
+            let mut lpx = if kind != 0 {
+                unpack_host(kind, count, slice)
+            } else {
+                bytemuck::pod_collect_to_vec::<u8, [f32; 4]>(slice)
+            };
+            if kind == 0 && !im.color {
+                for p in &mut lpx {
+                    *p = [p[0], p[0], p[0], 1.0];
+                }
+            }
+            out.push(Image { w: lw, h: lh, color: im.color, px: lpx });
+        }
+        self.release_fxmap_patterns(pats);
+        Ok(Some(out))
     }
 
     pub fn download(&mut self, id: usize) -> Result<Image, String> {
