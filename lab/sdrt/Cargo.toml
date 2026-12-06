@@ -1,7 +1,7 @@
 # open-sbsar: the library (src/lib.rs) and the sdrt command-line tool (src/main.rs).
 [package]
 name = "open-sbsar"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A clean-room engine for compiled Substance archives (.sbsar)"
 license = "MIT OR Apache-2.0"

@@ -10,7 +10,11 @@ owner; it is used here only to name the file format this project interoperates w
 
 ## Status
 
-Version 0.1: usable, under active development.
+Version 0.2: usable, under active development.
+
+**What's new in 0.2:** major performance and memory optimizations. Added GPU memory spilling. All
+1,388 tested materials now render successfully on the GPU. Up to 40x faster than v0.1 on my
+development PC!
 
 - **Accuracy**, measured against Substance 3D Designer 14.1's own renderer (its Vulkan engine) on
   227 real materials at 128², every internal node compared: 88.6% of the nodes are identical
@@ -39,7 +43,7 @@ Version 0.1: usable, under active development.
 
 ```toml
 [dependencies]
-open-sbsar = "0.1"            # default feature "gpu" (wgpu 30); default-features = false: CPU only
+open-sbsar = "0.2"            # default feature "gpu" (wgpu 30); default-features = false: CPU only
 ```
 
 ```rust
