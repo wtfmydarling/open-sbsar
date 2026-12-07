@@ -32,7 +32,7 @@ development PC!
 - **Image inputs** (curvature, ambient occlusion, position, normal maps…) are evaluated: pass
   images with `Parameters::set_image` (CLI: `--set-image IDENT=path`).
 - **Pure Rust**: the `.sbsar` archive is read by the crate's own 7z reader; no external tools.
-- **Not yet**: WebAssembly/WebGPU.
+- **Not yet**: WebAssembly/WebGPU has not yet been specifically targeted or tested.
 - **Known limits**:
   - **Historical v0.1 limitation:** 17 of the 1,388 library files exceeded the available GPU memory on the 12 GB card used for testing. GPU rendering returned an error for these files, while the CPU path could still render them, slowly. This limitation was addressed in v0.2 through GPU memory spilling and related memory optimizations; all 1,388 tested materials now render successfully on the GPU.
   - Malformed archives and programs return errors instead of crashing (fuzz-tested), but a hostile file can still make a render take minutes or several GB (as large valid files do): run untrusted files with a time and memory limit.
