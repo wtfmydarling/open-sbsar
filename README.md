@@ -1,4 +1,5 @@
 # open-sbsar
+[![Listed in Awesome Reverse-Engineered](https://img.shields.io/badge/listed%20in-awesome--reverse--engineered-ffb000?style=flat-square&labelColor=0e0f0d)](https://awesome.alexgaoth.com/#q=open-sbsar)
 
 An open, clean-room engine for compiled Substance archives (`.sbsar`): a Rust library that opens
 `.sbsar` files, exposes their parameters and renders their outputs on the GPU (wgpu/Vulkan) or on
